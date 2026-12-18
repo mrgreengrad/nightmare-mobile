@@ -1,0 +1,30 @@
+diff --git a/src/ggml-hexagon/ggml-hexagon.cpp b/src/ggml-hexagon/ggml-hexagon.cpp
+index d511d8b..0000000 100644
+--- a/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -589,7 +589,12 @@
+ 
+     void mmap() {
+         if (!this->mem) return;
+-        fastrpc_map_flags flags = this->pinned ? FASTRPC_MAP_FD : FASTRPC_MAP_FD_DELAYED;
++        // arch69/v69 FastRPC delayed mappings are unreliable: the DSP-side
++        // HAP_mmap fails even for tiny buffers once the Anima graph starts.
++        // Pin every mapping on this architecture so HAP_mmap happens at
++        // attach time instead of inside the first op batch.
++        bool use_pinned = this->pinned || opt_arch == 69;
++        fastrpc_map_flags flags = use_pinned ? FASTRPC_MAP_FD : FASTRPC_MAP_FD_DELAYED;
+ 
+         int err = fastrpc_mmap(sess->domain_id, fd(), (void *) base(), 0, size(), flags);
+         if (err != 0) {
+@@ -2107,7 +2112,10 @@
+         this->sess = sess;
+ 
+         n_bufs_max = HTP_OP_MAX_BUFS;
+-        n_ops_max  = batch_size;
++        n_ops_max  = opt_arch == 69 ? 1 : batch_size;
++        if (opt_arch == 69) {
++            n_bufs_max = 2;
++        }
+         n_tens_max = std::min<size_t>(n_ops_max + n_ops_max * HTP_OP_MAX_INPUTS, HTP_OP_MAX_TENSORS);
+ 
+         b_vmem_max = max_vmem;
