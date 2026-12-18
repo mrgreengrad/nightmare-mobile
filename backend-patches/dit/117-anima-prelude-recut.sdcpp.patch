@@ -1,0 +1,37 @@
+diff --git a/src/model/diffusion/anima.hpp b/src/model/diffusion/anima.hpp
+index 35a3d48..0000000 100644
+--- a/src/model/diffusion/anima.hpp
++++ b/src/model/diffusion/anima.hpp
+@@ -515,10 +515,13 @@
+                 }
+             }
+             x = x_embedder->forward(ctx, x);
++            sd::ggml_graph_cut::mark_graph_cut(x, "anima.prelude.x", "x");
+ 
+             auto timestep_proj     = ggml_ext_timestep_embedding(ctx->ggml_ctx, timestep, static_cast<int>(config.hidden_size));
+             auto temb              = t_embedder->forward(ctx, timestep_proj);
+             auto embedded_timestep = t_embedding_norm->forward(ctx, timestep_proj);
++            sd::ggml_graph_cut::mark_graph_cut(temb, "anima.prelude.t", "temb");
++            sd::ggml_graph_cut::mark_graph_cut(embedded_timestep, "anima.prelude.t", "embedded_timestep");
+ 
+             if (t5_ids != nullptr) {
+                 auto adapted_context = llm_adapter->forward(ctx, encoder_hidden_states, t5_ids, adapter_q_pe, adapter_k_pe);
+@@ -542,11 +545,13 @@
+                 }
+                 encoder_hidden_states = adapted_context;
+             }
+-
+-            sd::ggml_graph_cut::mark_graph_cut(x, "anima.prelude", "x");
+-            sd::ggml_graph_cut::mark_graph_cut(embedded_timestep, "anima.prelude", "embedded_timestep");
+-            sd::ggml_graph_cut::mark_graph_cut(temb, "anima.prelude", "temb");
+-            sd::ggml_graph_cut::mark_graph_cut(encoder_hidden_states, "anima.prelude", "context");
++            sd::ggml_graph_cut::mark_graph_cut(encoder_hidden_states, "anima.prelude.context", "context");
++
++            // Split the prelude into three independent cuts. The original single
++            // anima.prelude segment feeds too many HTP ops into one graph on arch69
++            // (SCALE/REPEAT + MUL_MAT + RMS_NORM + MUL + FLASH_ATTN_EXT + MODULATE),
++            // and the DSP stops while mapping that batch. Separate cuts let the
++            // scheduler drain each group before the next one starts.
+ 
+             for (int i = 0; i < config.num_layers; i++) {
+                 auto block = std::dynamic_pointer_cast<TransformerBlock>(blocks["blocks." + std::to_string(i)]);
