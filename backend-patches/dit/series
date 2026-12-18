@@ -106,3 +106,4 @@ backend-patches/dit/115-hexagon-w8a8-hmx.ggml.patch
 backend-patches/dit/116-moss-extern-progress.sdcpp.patch
 backend-patches/dit/117-anima-prelude-recut.sdcpp.patch
 backend-patches/dit/118-hexagon-v69-pinned-scheduler.ggml.patch
+backend-patches/dit/119-residency-block-env.sdcpp.patch

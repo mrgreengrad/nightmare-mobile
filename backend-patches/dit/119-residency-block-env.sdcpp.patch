@@ -1,0 +1,68 @@
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <cstdlib>
+ #include <iterator>
+ #include <mutex>
+ #include <tuple>
+@@ -17,6 +18,23 @@
+     return offset + align;
+ }
+ 
++// nightmare dit/119: a v69 HTP process on SM7475 cannot HAP_mmap a 48-64 MB buffer. Keep the
++// source default, but let nightmare-dit-env.txt shrink both residency and staging blocks.
++size_t ModelManager::residency_block_bytes() {
++    const char* value = std::getenv("NM_RESIDENCY_BLOCK_MB");
++    if (value == nullptr || value[0] == '\0') {
++        return MAX_RESIDENCY_BLOCK_BYTES;
++    }
++    unsigned long mb = std::strtoul(value, nullptr, 0);
++    if (mb == 0) {
++        return MAX_RESIDENCY_BLOCK_BYTES;
++    }
++    if (mb > 64) {
++        mb = 64;
++    }
++    return static_cast<size_t>(mb) * 1024ULL * 1024ULL;
++}
++
+ static bool lora_specs_equal(const std::vector<ModelManager::LoraSpec>& lhs,
+                              const std::vector<ModelManager::LoraSpec>& rhs) {
+     if (lhs.size() != rhs.size()) {
+@@ -534,8 +552,8 @@
+         const size_t alignment = ggml_backend_buft_get_alignment(staging_buft);
+         size_t backend_limit   = ggml_backend_buft_get_max_size(staging_buft);
+         if (!ggml_backend_buft_is_host(staging_buft) &&
+-            (backend_limit == 0 || backend_limit > MAX_RESIDENCY_BLOCK_BYTES)) {
+-            backend_limit = MAX_RESIDENCY_BLOCK_BYTES;
++            (backend_limit == 0 || backend_limit > residency_block_bytes())) {
++            backend_limit = residency_block_bytes();
+         }
+ 
+         const int64_t t0     = ggml_time_ms();
+@@ -846,8 +864,8 @@
+         size_t alignment                        = ggml_backend_buft_get_alignment(params_buft);
+         size_t max_size                         = ggml_backend_buft_get_max_size(params_buft);
+         if (!ggml_backend_buft_is_host(params_buft) &&
+-            (max_size == 0 || max_size > MAX_RESIDENCY_BLOCK_BYTES)) {
+-            max_size = MAX_RESIDENCY_BLOCK_BYTES;
++            (max_size == 0 || max_size > residency_block_bytes())) {
++            max_size = residency_block_bytes();
+         }
+ 
+         auto alloc_chunk = [&](const std::vector<TensorState*>& chunk, size_t chunk_size) -> bool {
+--- a/src/model_manager.h
++++ b/src/model_manager.h
+@@ -33,6 +33,9 @@
+ private:
+     static constexpr size_t MAX_RESIDENCY_BLOCK_BYTES = 64ULL * 1024ULL * 1024ULL;
+ 
++    // nightmare dit/119: NM_RESIDENCY_BLOCK_MB can shrink params/staging buffers.
++    static size_t residency_block_bytes();
++
+     struct TensorState {
+         std::string name;
+         ggml_tensor* tensor      = nullptr;
