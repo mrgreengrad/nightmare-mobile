@@ -1,19 +1,21 @@
 diff --git a/moss/hexagon/mega/blk.c b/moss/hexagon/mega/blk.c
 --- a/moss/hexagon/mega/blk.c
 +++ b/moss/hexagon/mega/blk.c
-@@ -18,7 +18,10 @@
+@@ -18,8 +18,11 @@
  
  typedef uint16_t u16;
  #define T16 1024          /* halfwords per h16 tile */
 -#define VT_TAB (7u << 20) /* tables at the top 1 MB of VTCM */
+-#define VT_BIAS ((8u << 20) - 4096)   /* v73+ HMX drain bias/scale block (hmxv73.c): the last 4 KB. Above the tables + scratch (7 MB .. 7 MB + 392 KB) and the self-test
 +/* backend-patches/hexanima/007: MOSS tree 4MB VTCM fallback (SM7475 / 7+ Gen 2, v69).
-+   8 MB devices keep HexAnima's original 7 MB table offset; 4 MB devices put tables at 3 MB. */
++   8 MB devices keep HexAnima's original offsets; 4 MB devices shrink tables, bias and self-test to fit. */
 +static size_t g_vt_size = 8u << 20;
 +#define VT_TAB (g_vt_size - (1u << 20))   /* tables in the top 1 MB of whatever VTCM we got */
++#define VT_BIAS (g_vt_size - 4096)   /* v73+ HMX drain bias/scale block (hmxv73.c): the last 4 KB. Above the tables + scratch (7 MB .. 7 MB + 392 KB) and the self-test
+                                          tiles (8 MB - 16 KB .. 8 MB - 10 KB); gemm2 stays below 7 MB - 64 KB; attn_run takes 2 KB x (17 nkb + 5) from 0, which reaches
+                                          8 MB - 4 KB only at nkb >= 241, where it overflows the 8 MB anyway (it must stay below VT_TAB: nkb <= 210, 6720 tokens) */
  
- static u16 *g_et, *g_tabs, *g_tabs2; static HVX_Vector *g_scr;   /* tables (exp, 3 SiTU) + per-worker gather scratch */
- 
-@@ -100,8 +103,19 @@
+@@ -103,8 +106,19 @@
  void mega_blk_release(void) { if (!g_init) return; pool_quit(); if (g_vt) HAP_compute_res_release(g_ctx); g_vt = 0; g_init = 0; }
  static int vtcm_get(void) {
    compute_res_attr_t attr; HAP_compute_res_attr_init(&attr);
@@ -35,7 +37,7 @@ diff --git a/moss/hexagon/mega/blk.c b/moss/hexagon/mega/blk.c
    g_vt = (uint8_t *)HAP_compute_res_attr_get_vtcm_ptr(&attr);
    g_et = (u16 *)(g_vt + VT_TAB); g_tabs = g_et + 32768; g_tabs2 = g_tabs + 3 * 32768; g_scr = (HVX_Vector *)(g_vt + VT_TAB + 393216);
    memcpy(g_et, g_et_h, 65536); memcpy(g_tabs, g_tabs_h, 3 * 65536); memcpy(g_tabs2, g_tabs2_h, 2 * 65536);
-@@ -110,7 +124,7 @@
+@@ -113,7 +127,7 @@
  
  /* HMX self-test: one 32x32x32 fp16 tile of ones x ones must give 32.0 */
  static int hmx_selftest(uint8_t *vt) {
@@ -64,7 +66,7 @@ diff --git a/moss/hexagon/mega/gemm2.c b/moss/hexagon/mega/gemm2.c
    const size_t slabB = (size_t)kb * 2048, panelB = (size_t)kb * 4096;
 -  /* row group = as many slabs as VTCM allows (weights are re-read once per group): budget 7 MB minus 2 weight panels and the out buffers, equalised over the groups */
 -  int budget = (7 << 20) - 2 * (int)panelB - 65536; int RGmax = budget / (int)(slabB + 8192); if (RGmax < 1) RGmax = 1;
-+  /* 007: budget = (VTCM - 1 MB tables) minus 2 weight panels and the out buffers, equalised over the groups */
++  /* 007: budget = (VTCM - 1 MB tables) minus 2 weight panels and out buffers, equalised over the groups */
 +  int budget = (int)(g_vtcm_bytes - (1u << 20)) - 2 * (int)panelB - 65536; int RGmax = budget / (int)(slabB + 8192); if (RGmax < 1) RGmax = 1;
    int ngr = (rs + RGmax - 1) / RGmax; int RG = (rs + ngr - 1) / ngr;
    uint8_t *act = vtcm, *wb[2] = {vtcm + (size_t)RG * slabB, vtcm + (size_t)RG * slabB + panelB};
@@ -72,7 +74,7 @@ diff --git a/moss/hexagon/mega/gemm2.c b/moss/hexagon/mega/gemm2.c
 diff --git a/moss/hexagon/mega/gemm2.h b/moss/hexagon/mega/gemm2.h
 --- a/moss/hexagon/mega/gemm2.h
 +++ b/moss/hexagon/mega/gemm2.h
-@@ -18,6 +18,8 @@
+@@ -19,6 +19,8 @@
  void gemm_run_ex(const uint16_t *A, int M, int K, const uint16_t *W, int N, uint16_t *O, uint8_t *vtcm, const gemm_epi_t *epi);
  void gemm_run(const uint16_t *A, int M, int K, const uint16_t *W, int N, uint16_t *O, uint8_t *vtcm);
  void gemm_set_q8(int on);   /* weights W are q8 tiles (128 B scales + 1024 B int8, 1152 B per tile) dequantised to fp16 on the way into VTCM */
