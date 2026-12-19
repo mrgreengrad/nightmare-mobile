@@ -1,0 +1,22 @@
+diff --git a/src/ggml-hexagon/ggml-hexagon.cpp b/src/ggml-hexagon/ggml-hexagon.cpp
+index d1ae235..7a140b1 100644
+--- a/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -1659,7 +1659,7 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
+ 
+     if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+         extra->flags |= GGML_HEXAGON_TENSOR_WEIGHT;
+-        if (ggml_hexagon_is_repack_type(tensor->type)) {
++        if (ggml_hexagon_is_repack_type(tensor->type) && !ggml_hexagon_skip_repack(tensor)) {
+             extra->flags |= GGML_HEXAGON_TENSOR_REPACK;
+         }
+     }
+@@ -1838,7 +1838,7 @@ static void ggml_backend_hexagon_buffer_set_tensor_2d(ggml_backend_buffer_t buff
+ 
+     if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+         extra->flags |= GGML_HEXAGON_TENSOR_WEIGHT;
+-        if (ggml_hexagon_is_repack_type(tensor->type)) {
++        if (ggml_hexagon_is_repack_type(tensor->type) && !ggml_hexagon_skip_repack(tensor)) {
+             extra->flags |= GGML_HEXAGON_TENSOR_REPACK;
+         }
+     }
