@@ -1,0 +1,97 @@
+diff --git a/hexagon/mega/blk.c b/hexagon/mega/blk.c
+--- a/hexagon/mega/blk.c
++++ b/hexagon/mega/blk.c
+@@ -17,7 +17,10 @@
+ 
+ typedef uint16_t u16;
+ #define T16 1024          /* halfwords per h16 tile */
+-#define VT_TAB 0x7B0000u   /* tables (about 260 KB) at the very top of the 8 MB VTCM: the attention may use everything below (up to 231 key slabs = 7392 tokens) */
++/* backend-patches/hexanima/006: the table region sits at the top of VTCM. 8 MB devices keep HexAnima's
++   original 0x7B0000; 4 MB devices (SM7475 / 7+ Gen 2) get it at 0x3B0000. g_vt_size is set by vtcm_get(). */
++static size_t g_vt_size = 8u << 20;
++static size_t vt_tab(void) { return g_vt_size - 0x50000u; }   /* 0x7B0000 on 8 MB, 0x3B0000 on 4 MB */
+ 
+ static u16 *g_et, *g_t2; static HVX_Vector *g_scr;   /* tables + per-worker gather scratch */
+ 
+@@ -111,7 +114,8 @@
+ static int g_force_c = 0, g_force_q = 0;   /* test overrides of C / QB (0 = automatic) */
+ static void attn_chunked(const u16 *q, const u16 *k, const u16 *v, u16 *o, int nq, int nkv, uint8_t *vt) {
+   const int nkb = nkv / 32, hdt = 4;
+-  const size_t BUDGET = 6815744;   /* 6.5 MB: the tables sit at 7.7 MB */
++  /* backend-patches/hexanima/006: was 6.5 MB with tables at 7.7 MB; keep 1 MB headroom below the tables. */
++  const size_t BUDGET = g_vt_size - 0x150000u;   /* 6.65 MB on 8 MB, 2.65 MB on 4 MB */
+   int C = nkb < 128 ? nkb : 128; if (g_force_c > 0 && g_force_c < C) C = g_force_c;
+   while (C > 8 && (size_t)C * (4 + hdt + hdt + 1) * 2048 > BUDGET / 2) C = (C + 1) / 2;
+   const size_t chunkB = (size_t)C * (4 + hdt + hdt + 1) * 2048 + (size_t)(hdt + 1) * 2048, perSlab = (size_t)hdt * 2048 + (size_t)(hdt + 1) * 4096 + 2048;
+@@ -202,7 +206,7 @@
+ }
+ 
+ static void attn_run(const u16 *q, const u16 *k, const u16 *v, u16 *o, int nq, int nkv, uint8_t *vt) {
+-  if (g_force_c > 0 || attn_plain_bytes(nq, nkv / 32) > VT_TAB - 65536) attn_chunked(q, k, v, o, nq, nkv, vt);   /* the keys do not fit in VTCM (or a test forces it) */
++  if (g_force_c > 0 || attn_plain_bytes(nq, nkv / 32) > vt_tab() - 65536) attn_chunked(q, k, v, o, nq, nkv, vt);   /* the keys do not fit in VTCM (or a test forces it) */
+   else attn_plain(q, k, v, o, nq, nkv, vt);
+ }
+ 
+@@ -212,11 +216,23 @@
+ static uint32_t g_ctx; static uint8_t *g_vt; static int g_init; static u16 *g_et_h, *g_t2_h;
+ void mega_blk_release(void) { if (!g_init) return; pool_quit(); if (g_vt) HAP_compute_res_release(g_ctx); g_vt = 0; g_init = 0; }
+ static int vtcm_get(void) {
++  /* backend-patches/hexanima/006: try the original 8 MB first (SM8450/8475); if the device only has 4 MB
++     (SM7475 / 7+ Gen 2, still v69) fall back to 4 MB and shrink every VTCM budget to match. */
++  size_t want = 8u << 20;
+   compute_res_attr_t attr; HAP_compute_res_attr_init(&attr);
+-  HAP_compute_res_attr_set_vtcm_param(&attr, 8u << 20, 1); HAP_compute_res_attr_set_hmx_param(&attr, 1);
+-  g_ctx = HAP_compute_res_acquire(&attr, 5000000); if (!g_ctx) return -1;
+-  g_vt = (uint8_t *)HAP_compute_res_attr_get_vtcm_ptr(&attr); hmx_bias_setup(g_vt + (8u << 20) - 4096);
+-  g_et = (u16 *)(g_vt + VT_TAB); g_t2 = g_et + 32768; g_scr = (HVX_Vector *)(g_vt + VT_TAB + 262144);
++  HAP_compute_res_attr_set_vtcm_param(&attr, want, 1); HAP_compute_res_attr_set_hmx_param(&attr, 1);
++  g_ctx = HAP_compute_res_acquire(&attr, 5000000);
++  if (!g_ctx) {
++    want = 4u << 20;
++    HAP_compute_res_attr_init(&attr);
++    HAP_compute_res_attr_set_vtcm_param(&attr, want, 1); HAP_compute_res_attr_set_hmx_param(&attr, 1);
++    g_ctx = HAP_compute_res_acquire(&attr, 5000000);
++    if (!g_ctx) return -1;
++  }
++  g_vt_size = want;
++  gemm_set_vtcm_bytes(g_vt_size);
++  g_vt = (uint8_t *)HAP_compute_res_attr_get_vtcm_ptr(&attr); hmx_bias_setup(g_vt + g_vt_size - 4096);
++  g_et = (u16 *)(g_vt + vt_tab()); g_t2 = g_et + 32768; g_scr = (HVX_Vector *)(g_vt + vt_tab() + 262144);
+   memcpy(g_et, g_et_h, 65536); memcpy(g_t2, g_t2_h, 65536);
+   return 0;
+ }
+diff --git a/hexagon/mega/gemm2.c b/hexagon/mega/gemm2.c
+--- a/hexagon/mega/gemm2.c
++++ b/hexagon/mega/gemm2.c
+@@ -93,12 +93,19 @@
+   }
+ }
+ 
++/* backend-patches/hexanima/006: the VTCM a real device grants. 8 MB on SM8450/8475 (the original HexAnima
++   target); 4 MB on SM7475 (7+ Gen 2, also v69). Set by blk.c after acquire. One MB (the table/attention
++   region) is kept out of the GEMM budget, as the original 7 MB constant did on an 8 MB device. */
++static size_t g_vtcm_bytes = 8u << 20;
++void gemm_set_vtcm_bytes(size_t n) { if (n >= (2u << 20)) g_vtcm_bytes = n; }
++
+ void gemm_run_geo(const uint16_t *A, int M, int K, const uint16_t *W, int N, uint16_t *O, uint8_t *vtcm, const gemm_epi_t *epi, const gemm_geo_t *geo) {
+   const int lda = geo ? geo->lda : K / 32, ldw = geo ? geo->ldw : K / 32, kofs = geo ? geo->kofs : 0;
+   const int kb = K / 32, nb = N / 32, np = nb / 2, rs = M / 32;
+   const size_t slabB = (size_t)kb * 2048, panelB = (size_t)kb * 4096;
+-  /* row group = as many slabs as VTCM allows (weights are re-read once per group): budget 7 MB minus 2 weight panels and the out buffers, equalised over the groups */
+-  int budget = (7 << 20) - 2 * (int)panelB - 65536; int RGmax = budget / (int)(slabB + 8192); if (RGmax < 1) RGmax = 1;
++  /* row group = as many slabs as VTCM allows (weights are re-read once per group): budget (VTCM - 1 MB for
++     tables/attention) minus 2 weight panels and the out buffers, equalised over the groups */
++  int budget = (int)(g_vtcm_bytes - (1u << 20)) - 2 * (int)panelB - 65536; int RGmax = budget / (int)(slabB + 8192); if (RGmax < 1) RGmax = 1;
+   int ngr = (rs + RGmax - 1) / RGmax; int RG = (rs + ngr - 1) / ngr;
+   uint8_t *act = vtcm, *wb[2] = {vtcm + (size_t)RG * slabB, vtcm + (size_t)RG * slabB + panelB};
+   uint8_t *ob[2] = {wb[1] + panelB, wb[1] + panelB + (size_t)RG * 4096};
+diff --git a/hexagon/mega/gemm2.h b/hexagon/mega/gemm2.h
+--- a/hexagon/mega/gemm2.h
++++ b/hexagon/mega/gemm2.h
+@@ -18,3 +18,6 @@
+ void gemm_run_ex(const uint16_t *A, int M, int K, const uint16_t *W, int N, uint16_t *O, uint8_t *vtcm, const gemm_epi_t *epi);
+ void gemm_run(const uint16_t *A, int M, int K, const uint16_t *W, int N, uint16_t *O, uint8_t *vtcm);
+ void gemm_set_q8(int on);   /* weights W are q8 tiles (128 B scales + 1024 B int8, 1152 B per tile) dequantised to fp16 on the way into VTCM */
++/* backend-patches/hexanima/006: real VTCM size (8 MB on SM8450/8475, 4 MB on SM7475). Default 8 MB; the block
++   runner calls this after HAP_compute_res_acquire returns the actual size. The row-group budget follows it. */
++void gemm_set_vtcm_bytes(size_t n);
