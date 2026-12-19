@@ -1,0 +1,44 @@
+--- a/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -82,6 +82,14 @@
+ 
+ static ggml_hexagon_device_config opt_device_configs[GGML_HEXAGON_MAX_SESSIONS];
+ 
++// nightmare dit/121: Anima's t_embedder Q4_0 weights are small, short-row matrices. On SM7475
++// v69 HTP they kill the DSP process when repacked into 32x32 tiles. Keep them flat and let
++// HTP0 run the flat quantized matmul kernel instead.
++static bool ggml_hexagon_skip_repack(const struct ggml_tensor * t) {
++    const char * name = ggml_get_name(t);
++    return name != nullptr && strstr(name, "t_embedder") != nullptr;
++}
++
+ static int    opt_arch    = 0; // autodetect
+ static size_t opt_ndev    = 1;
+ static size_t opt_nhvx    = 0; // use all
+@@ -5124,7 +5132,7 @@
+                 return false;  // no broadcasting (for now)
+             }
+ 
+-            if (!src0->buffer) {
++            if (!src0->buffer && !ggml_hexagon_skip_repack(src0)) {
+                 sess->needs_repack.insert(src0);
+             }
+             break;
+@@ -5196,7 +5204,7 @@
+         src2->nb[1] < src2->ne[0] * sizeof(float)) {
+         return false;
+     }
+-    if (!src0->buffer) {
++    if (!src0->buffer && !ggml_hexagon_skip_repack(src0)) {
+         sess->needs_repack.insert(src0);
+     }
+ 
+@@ -5225,7 +5233,7 @@
+                 return false;
+             }
+ 
+-            if (!src0->buffer) {
++            if (!src0->buffer && !ggml_hexagon_skip_repack(src0)) {
+                 sess->needs_repack.insert(src0);
+             }
+             break;
