@@ -1,10 +1,11 @@
 diff --git a/src/model_manager.cpp b/src/model_manager.cpp
 --- a/src/model_manager.cpp
 +++ b/src/model_manager.cpp
-@@ -1004,6 +1004,27 @@
+@@ -1003,6 +1003,28 @@
+         LOG_ERROR("model manager params backend is null for tensor '%s'", state.name.c_str());
          return nullptr;
      }
- 
++
 +    // nightmare dit/124: Anima's embedder MUL_MATs are forced to the CPU backend
 +    // (see ggml patch 123) because they kill the v69 HTP. Keep their weights in a
 +    // host buffer from load time so they never enter HTP0 VRAM, matching the CPU
