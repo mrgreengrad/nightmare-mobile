@@ -1,0 +1,31 @@
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -1004,6 +1004,27 @@
+         return nullptr;
+     }
+ 
++    // nightmare dit/124: Anima's embedder MUL_MATs are forced to the CPU backend
++    // (see ggml patch 123) because they kill the v69 HTP. Keep their weights in a
++    // host buffer from load time so they never enter HTP0 VRAM, matching the CPU
++    // compute path and avoiding a cross-backend copy on the DSP.
++    static const char * kEmbedderNames[] = {
++        "x_embedder", "t_embedder", "t_embedding", "t_embedding_norm"
++    };
++    bool is_embedder = false;
++    for (const char * needle : kEmbedderNames) {
++        if (state.name.find(needle) != std::string::npos) {
++            is_embedder = true;
++            break;
++        }
++    }
++    if (is_embedder) {
++        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++        if (cpu_dev != nullptr) {
++            return ggml_backend_dev_buffer_type(cpu_dev);
++        }
++    }
++
+     ggml_backend_buffer_type_t params_buft = nullptr;
+     if (state.compute_backend != nullptr && state.params_backend != state.compute_backend) {
+         ggml_backend_dev_t compute_dev = ggml_backend_get_device(state.compute_backend);
