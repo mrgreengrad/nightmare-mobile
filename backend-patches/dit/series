@@ -107,3 +107,4 @@ backend-patches/dit/116-moss-extern-progress.sdcpp.patch
 backend-patches/dit/117-anima-prelude-recut.sdcpp.patch
 backend-patches/dit/118-hexagon-v69-pinned-scheduler.ggml.patch
 backend-patches/dit/119-residency-block-env.sdcpp.patch
+backend-patches/dit/120-residency-block-cap-host.sdcpp.patch

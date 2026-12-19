@@ -1,0 +1,25 @@
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -551,8 +551,9 @@
+ 
+         const size_t alignment = ggml_backend_buft_get_alignment(staging_buft);
+         size_t backend_limit   = ggml_backend_buft_get_max_size(staging_buft);
+-        if (!ggml_backend_buft_is_host(staging_buft) &&
+-            (backend_limit == 0 || backend_limit > residency_block_bytes())) {
++        // nightmare dit/120: cap host staging buffers too. A segmented Anima graph still asked
++        // HTP0 for a 48 MB buffer even with NM_RESIDENCY_BLOCK_MB=16.
++        if (backend_limit == 0 || backend_limit > residency_block_bytes()) {
+             backend_limit = residency_block_bytes();
+         }
+ 
+@@ -863,8 +864,8 @@
+         const std::vector<TensorState*>& states = pair.second;
+         size_t alignment                        = ggml_backend_buft_get_alignment(params_buft);
+         size_t max_size                         = ggml_backend_buft_get_max_size(params_buft);
+-        if (!ggml_backend_buft_is_host(params_buft) &&
+-            (max_size == 0 || max_size > residency_block_bytes())) {
++        // nightmare dit/120: cap host params buffers too (the 48 MB failure was a host buft).
++        if (max_size == 0 || max_size > residency_block_bytes()) {
+             max_size = residency_block_bytes();
+         }
+ 
