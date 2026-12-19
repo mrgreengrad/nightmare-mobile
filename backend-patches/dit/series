@@ -110,3 +110,4 @@ backend-patches/dit/119-residency-block-env.sdcpp.patch
 backend-patches/dit/120-residency-block-cap-host.sdcpp.patch
 backend-patches/dit/121-anima-tembedder-no-repack.ggml.patch
 backend-patches/dit/122-anima-tembedder-no-repack-settensor.ggml.patch
+backend-patches/dit/123-anima-embedder-mulmat-cpu.ggml.patch

@@ -1,0 +1,30 @@
+diff --git a/src/ggml-hexagon/ggml-hexagon.cpp b/src/ggml-hexagon/ggml-hexagon.cpp
+index 7a140b1..ce91497 100644
+--- a/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -5276,10 +5276,25 @@ static bool ggml_hexagon_tensor_is_non_host(const struct ggml_hexagon_session *
+     GGML_UNUSED(sess);
+ }
+ 
++// nightmare dit/123: Anima's x_embedder / t_embedder MUL_MATs kill the v69 HTP
++// process regardless of repack or buffer layout. Force these few ops to the CPU
++// backend; the rest of the DiT blocks still run on HTP0.
++static bool ggml_hexagon_force_cpu_op(const struct ggml_tensor * t) {
++    const char * name = ggml_get_name(t);
++    if (name == nullptr) return false;
++    return strstr(name, "x_embedder") != nullptr ||
++           strstr(name, "t_embedder") != nullptr ||
++           strstr(name, "t_embedding") != nullptr;
++}
++
+ static bool ggml_hexagon_supported_mul_mat(const struct ggml_hexagon_session * sess, const struct ggml_tensor * dst) {
+     const struct ggml_tensor * src0 = dst->src[0];
+     const struct ggml_tensor * src1 = dst->src[1];
+ 
++    if (ggml_hexagon_force_cpu_op(src0) || ggml_hexagon_force_cpu_op(dst)) {
++        return false;
++    }
++
+     if (dst->type != GGML_TYPE_F32) {
+         return false;
+     }
