@@ -6,3 +6,4 @@
 004-animaconv-gguf.patch
 005-moss-hmxv73-drain.patch
 006-vtcm-4mb-fallback.patch
+007-moss-vtcm-4mb-fallback.patch
