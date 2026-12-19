@@ -1,6 +1,8 @@
+diff --git a/src/ggml-hexagon/ggml-hexagon.cpp b/src/ggml-hexagon/ggml-hexagon.cpp
+index b871d67..d1ae235 100644
 --- a/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/src/ggml-hexagon/ggml-hexagon.cpp
-@@ -82,6 +82,14 @@
+@@ -85,6 +85,14 @@ struct ggml_hexagon_device_config {
  
  static ggml_hexagon_device_config opt_device_configs[GGML_HEXAGON_MAX_SESSIONS];
  
@@ -15,7 +17,7 @@
  static int    opt_arch    = 0; // autodetect
  static size_t opt_ndev    = 1;
  static size_t opt_nhvx    = 0; // use all
-@@ -5124,7 +5132,7 @@
+@@ -5299,7 +5307,7 @@ static bool ggml_hexagon_supported_mul_mat(const struct ggml_hexagon_session * s
                  return false;  // no broadcasting (for now)
              }
  
@@ -24,7 +26,7 @@
                  sess->needs_repack.insert(src0);
              }
              break;
-@@ -5196,7 +5204,7 @@
+@@ -5374,7 +5382,7 @@ static bool ggml_hexagon_supported_mul_mat_segmented(const struct ggml_hexagon_s
          src2->nb[1] < src2->ne[0] * sizeof(float)) {
          return false;
      }
@@ -33,7 +35,7 @@
          sess->needs_repack.insert(src0);
      }
  
-@@ -5225,7 +5233,7 @@
+@@ -5403,7 +5411,7 @@ static bool ggml_hexagon_supported_mul_mat_id(const struct ggml_hexagon_session
                  return false;
              }
  
