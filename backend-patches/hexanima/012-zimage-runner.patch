@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,485 @@
+@@ -0,0 +1,492 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -477,6 +477,13 @@ new file mode 100644
 +  std::string packdir = argc > 1 ? argv[1] : "";
 +  std::string root = argc > 3 ? argv[3] : "/data/local/tmp/zimage/req";
 +  fprintf(stderr, "zimagerun pack=%s root=%s\n", packdir.c_str(), root.c_str());
++  // ⭐ Load the small-model glue (x/t/cap embed, adaLN, final layer). Without this the
++  // g_glue map stays empty and every get() throws std::out_of_range on the first DiT call.
++  if (!g_glue.load(packdir + "/glue.bin")) {
++    fprintf(stderr, "cannot load glue.bin from %s\n", packdir.c_str());
++    return 1;
++  }
++  fprintf(stderr, "glue loaded: %zu tensors\n", g_glue.t.size());
 +  int next = 0;
 +  std::string ready_p = root + "/ready", done_p = root + "/done";
 +  while (true) {
