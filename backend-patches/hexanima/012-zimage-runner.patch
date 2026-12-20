@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,580 @@
+@@ -0,0 +1,582 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -532,9 +532,11 @@ new file mode 100644
 +    par_for(nImg < 32 ? 1 : nImg, [&](int t) {
 +      if (t >= nImg) return;
 +      const f32 *row = imgseq + (size_t)t * DIM;
-+      f32 ss = 0; for (int i = 0; i < DIM; i++) ss += row[i] * row[i];
++      // z_image.hpp FinalLayer uses LayerNorm (ggml_norm: subtract mean), NOT RMSNorm.
++      f32 mean = 0; for (int i = 0; i < DIM; i++) mean += row[i]; mean /= DIM;
++      f32 ss = 0; for (int i = 0; i < DIM; i++) { f32 d = row[i] - mean; ss += d * d; }
 +      f32 inv = 1.0f / sqrtf(ss / DIM + 1e-6f);   // LayerNorm eps
-+      for (int i = 0; i < DIM; i++) normed[i] = row[i] * inv;
++      for (int i = 0; i < DIM; i++) normed[i] = (row[i] - mean) * inv;
 +      for (int i = 0; i < DIM; i++) modded[i] = normed[i] * (1.0f + scale[i]);
 +      linear(modded, out64, lin_w, lin_b, DIM, 64);
 +      // unpatchify: token t -> (iy=t/Wl, ix=t%Wl), 2x2 patch x 16 channels
