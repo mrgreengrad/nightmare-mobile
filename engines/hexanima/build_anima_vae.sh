@@ -1,6 +1,9 @@
 #!/bin/bash
 # Anima's tiny decoder (TAEHV taew2_1, one 64x96 latent = 512x768 px) as fp16 QNN context binaries, one per Hexagon arch.
-#   build_anima_vae.sh QAIRT_ROOT HEXANIMA_DIR TAEW_DIR WORKDIR "v69:36 v79:69" [VTCM_MB]
+#   build_anima_vae.sh QAIRT_ROOT HEXANIMA_DIR TAEW_DIR WORKDIR "v69:36 v79:69" [VTCM_MB] [FP16]
+# FP16=1 (default) is HexAnima's setting: fp16 DLC + fp16_relaxed_precision. SM7475 (7+ Gen 2) is v69 but its
+# DSP rejects "Request feature fp16 enable with value 1 unsupported" (0x138d) -> pass FP16=0 to build a
+# plain fp32 DLC with no fp16 relaxed precision, which does not request that feature.
 # QAIRT_ROOT = an unpacked SDK; HEXANIMA_DIR = the pinned HexAnima checkout (export/export_vae.py, taehv_torch.py);
 # TAEW_DIR holds taew2_1.safetensors; each ARCH:SOC pair is a dsp_arch and its soc_model (v69:36 = SM8450, the
 # 8 Gen 1 the route is for; v79:69 = SM8750, the S25 Ultra, for plumbing and timing tests only).
@@ -10,7 +13,7 @@
 # Converter and generator settings are HexAnima's (export/build_vae.sh): fp16 DLC, O 3, fp16_relaxed_precision, burst.
 # Called by .github/workflows/hexanima-vae.yml, job anima.
 set -euo pipefail
-Q=$1; HX=$2; T=$3; W=$4; ARCHES=${5:-"v69:36"}; VTCM=${6:-8}
+Q=$1; HX=$2; T=$3; W=$4; ARCHES=${5:-"v69:36"}; VTCM=${6:-8}; FP16=${7:-1}
 HERE=$(cd "$(dirname "$0")" && pwd)
 N=anima_vae
 mkdir -p "$W"; cd "$W"
@@ -23,17 +26,27 @@ python -I "$HERE/export_vae_anima.py" "$HX/export" "$T" "$N.onnx"
 ls -l "$N.onnx"
 echo "::endgroup::"
 
-echo "::group::qairt-converter"
-qairt-converter --onnx_no_simplification --input_network "$N.onnx" --output_path "$N.dlc" --float_bitwidth 16
+echo "::group::qairt-converter (FP16=$FP16)"
+if [ "$FP16" = "1" ]; then
+  qairt-converter --onnx_no_simplification --input_network "$N.onnx" --output_path "$N.dlc" --float_bitwidth 16
+else
+  qairt-converter --onnx_no_simplification --input_network "$N.onnx" --output_path "$N.dlc"
+fi
 ls -l "$N.dlc"
 echo "::endgroup::"
 
 for pair in $ARCHES; do
   A=${pair%%:*}; SOC=${pair##*:}; B=${N}_$A
   echo "::group::context $B (dsp_arch $A, soc_model $SOC)"
-  cat > "htp_config_$B.json" <<EOF
+  if [ "$FP16" = "1" ]; then
+    cat > "htp_config_$B.json" <<EOF
 {"graphs":[{"vtcm_mb":$VTCM,"graph_names":["$N"],"O":3.0,"fp16_relaxed_precision":1}],"devices":[{"dsp_arch":"$A","soc_model":$SOC,"cores":[{"perf_profile":"burst","rpc_control_latency":100}]}]}
 EOF
+  else
+    cat > "htp_config_$B.json" <<EOF
+{"graphs":[{"vtcm_mb":$VTCM,"graph_names":["$N"],"O":3.0}],"devices":[{"dsp_arch":"$A","soc_model":$SOC,"cores":[{"perf_profile":"burst","rpc_control_latency":100}]}]}
+EOF
+  fi
   cat > "htp_backend_$B.json" <<EOF
 {"backend_extensions":{"shared_library_path":"libQnnHtpNetRunExtensions.so","config_file_path":"$PWD/htp_config_$B.json"}}
 EOF
