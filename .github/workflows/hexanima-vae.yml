@@ -35,6 +35,9 @@ on:
       anima_arches:
         description: "Anima decoder contexts, dsp_arch:soc_model pairs (v69:36 = SM8450 for the route; v79:69 = SM8750, S25 tests)"
         default: "v69:36 v79:69"
+      anima_vtcm_mb:
+        description: "VTCM MB for the Anima decoder context (8 = SM8450/8475; 4 = SM7475 / 7+ Gen 2)"
+        default: "8"
   push:
     branches: [hexanima-v69]
     paths:
@@ -57,6 +60,7 @@ env:
   HX_TAG: ${{ inputs.hexagon_tag || 'v0.8' }}
   REL_TAG: ${{ inputs.release_tag || '' }}
   ANIMA_ARCHES: ${{ inputs.anima_arches || 'v69:36 v79:69' }}
+  ANIMA_VTCM: ${{ inputs.anima_vtcm_mb || '8' }}
   # Anima's decoder weights: TAEHV taew2_1 (madebyollin/taehv, MIT) at the commit the app downloads (HexAnima.TAEW21).
   TAEW_URL: https://raw.githubusercontent.com/madebyollin/taehv/fa579a9a726b0a55951998d73e309bfdf0abd342/safetensors/taew2_1.safetensors
   TAEW_BYTES: "22642902"
@@ -319,7 +323,7 @@ jobs:
         run: |
           set -euo pipefail
           . ~/venv/bin/activate
-          bash engines/hexanima/build_anima_vae.sh "$QAIRT_ROOT" "$RUNNER_TEMP/hx" "$RUNNER_TEMP/taew" "$RUNNER_TEMP/actx" "$ANIMA_ARCHES"
+          bash engines/hexanima/build_anima_vae.sh "$QAIRT_ROOT" "$RUNNER_TEMP/hx" "$RUNNER_TEMP/taew" "$RUNNER_TEMP/actx" "$ANIMA_ARCHES" "$ANIMA_VTCM"
 
       # The same graph as an fp32 DLC on the SDK's x86 CPU backend against the torch output of the same z.
       - name: Check the converted graph against torch on the CPU backend
@@ -344,7 +348,7 @@ jobs:
           cp "$RUNNER_TEMP"/actx/anima_vae_v*.bin "$RUNNER_TEMP"/actx/anima_vae_v*.info.json "$RUNNER_TEMP/apkg/"
           cd "$RUNNER_TEMP/apkg"
           sha256sum anima_vae_v*.bin | tee SHA256SUMS
-          { echo "qairt $QV"; echo "arches $ANIMA_ARCHES"; echo "weights $TAEW_URL"; echo "hexanima $HX_REF"; } > BUILD_INFO.txt
+          { echo "qairt $QV"; echo "arches $ANIMA_ARCHES"; echo "vtcm_mb $ANIMA_VTCM"; echo "weights $TAEW_URL"; echo "hexanima $HX_REF"; } > BUILD_INFO.txt
           for b in anima_vae_v*.bin; do echo "- \`$b\` $(stat -c %s "$b") B, sha256 \`$(sha256sum "$b" | cut -d' ' -f1)\`" >> "$GITHUB_STEP_SUMMARY"; done
 
       - uses: actions/upload-artifact@v4
