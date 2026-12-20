@@ -2,7 +2,7 @@ diff --git a/src/model/diffusion/zimage_extern.hpp b/src/model/diffusion/zimage_
 new file mode 100644
 --- /dev/null
 +++ b/src/model/diffusion/zimage_extern.hpp
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,177 @@
 +// Nightmare dit/117 — Z-Image-Turbo DiT on HexAnima's v69 HMX kernels.
 +// Mirrors dit/109 (AnimaExtern) but for ZImageRunner: sd.cpp keeps the Qwen3-4B
 +// text encoder and the flow-Euler sampler; only the DiT forward goes to the
@@ -157,7 +157,10 @@ new file mode 100644
 +    if (!f) { LOG_ERROR("zimage extern: no velocity"); return false; }
 +    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
 +    if (n != (long)C * H * W * 4) { fclose(f); LOG_ERROR("zimage extern: short velocity %ld", n); return false; }
-+    out = sd::Tensor<float>(std::vector<int64_t>{C, H, W});
++    // ⚠ Match x's EXACT shape (Z-Image latent is [W,H,C,1], 4-D ggml order). The runner writes
++    // velocity C-first [C][H][W] (same layout as AnimaExtern's v), which is contiguous and
++    // identical to x's element order — just give it x's shape, like dit/109 does.
++    out = sd::Tensor<float>(xs);
 +    size_t got = fread(out.data(), 4, (size_t)C * H * W, f); fclose(f);
 +    unlink((d + "/done").c_str()); unlink((d + "/ready").c_str());
 +    return got == (size_t)C * H * W;
@@ -197,7 +200,6 @@ diff --git a/src/model/diffusion/z_image.hpp b/src/model/diffusion/z_image.hpp
 +            }
              static const std::vector<sd::Tensor<float>> empty_ref_latents;
              return compute(n_threads,
-
 diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
 --- a/src/pipeline/diffusion_engine.cpp
 +++ b/src/pipeline/diffusion_engine.cpp
@@ -213,7 +215,7 @@ diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.c
          extension->add_ignore_tensors(ignore_tensors);
      }
 +    if (ZImageExtern::enabled()) {
-+        // Z-Image's DiT runs in zimagerun (blkNN.bin), not in these ggml tensors. On the
++        // Z-Image DiT runs in zimagerun (blkNN.bin), not in these ggml tensors. On the
 +        // NPU route the DiT weights are absent/zero placeholders, so skip their metadata
 +        // validation; the extern hook supplies every velocity from the HMX kernels.
 +        ignore_tensors.insert("model.diffusion_model.");
