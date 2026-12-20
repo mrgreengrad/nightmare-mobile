@@ -22,7 +22,7 @@ diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
 new file mode 100644
 --- /dev/null
 +++ b/zimage/hexagon/mega/blk.c
-@@ -0,0 +1,420 @@
+@@ -0,0 +1,423 @@
 +/* One Anima DiT block (self-attn, cross-attn, MLP) on HMX, activations in crouton tiles, shared blob in DDR. */
 +#include <stdint.h>
 +#include <stdlib.h>
@@ -322,7 +322,10 @@ new file mode 100644
 +  const int ntok = meta[M_NTOK], ns = ntok / 32;
 +#define BUF(m) (blob + meta[m])
 +#define WB(o) ((const u16 *)(wts + (o)))
-+  float *x = (float *)BUF(M_X); const float *mod = (const float *)modp, *gain = (const float *)(wts + W_GAIN), *cosT = (const float *)BUF(M_COS), *sinT = (const float *)BUF(M_SIN);
++  // ⚠ Z-Image modulation is 6*3840*4 = 92160 B, which exceeds the qaic-generated RPC
++  // sequence<uint8> mod marshal limit (mega_block returned 0x27). The host writes it into
++  // the blob's M_MOD region instead; modp/modlen are kept for the IDL signature only.
++  float *x = (float *)BUF(M_X); const float *mod = (const float *)BUF(M_MOD), *gain = (const float *)(wts + W_GAIN), *cosT = (const float *)BUF(M_COS), *sinT = (const float *)BUF(M_SIN);
 +  u16 *h16 = (u16 *)BUF(M_H), *q16 = (u16 *)BUF(M_Q), *k16 = (u16 *)BUF(M_K), *v16 = (u16 *)BUF(M_V), *o16 = (u16 *)BUF(M_O), *t16 = (u16 *)BUF(M_T), *mid = (u16 *)BUF(M_MID);
 +  u16 *Lq = (u16 *)BUF(M_LQ), *Lo = (u16 *)BUF(M_LO), *Lu = (u16 *)BUF(M_LU), *Ld = (u16 *)BUF(M_LD);
 +  static HVX_Vector LM[MAXNCB] __attribute__((aligned(128))), LN[MAXNCB] __attribute__((aligned(128)));
@@ -531,24 +534,29 @@ diff --git a/zimage/hexagon/mega/blk_meta.h b/zimage/hexagon/mega/blk_meta.h
 new file mode 100644
 --- /dev/null
 +++ b/zimage/hexagon/mega/blk_meta.h
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,35 @@
 +#pragma once
 +/* Z-Image block: byte offsets (bytes) into the shared activation blob, passed as int32 meta[].
 +   Derived from MOSS tree; all tile offsets recomputed for hidden=3840 (NCB=120), FFN=10240.
 +   q8 tile record = 1152 B; kb = NCB+4 = 124 (4 extra K tiles hold LoRA-B / bias). */
 +enum { M_X = 0, M_COS, M_SIN, M_H, M_Q, M_K, M_V, M_O, M_T, M_MID, M_LQ, M_LO, M_LU, M_LD,
-+       M_NTOK, M_NVALID, M_STOP, M_NW, M_REL, M_FIRST, M_MODE, M_NCB, M_FMT, M_ROWS, M_CS, M_WOFF, M_NMETA };   /* M_WOFF: byte offset of this pack inside the weights buffer */   /* MODE 20: TE delta-net layer, 21: TE full-attention layer (pack = header table + matrices + f32 vectors), M_ROWS: fp32 row scratch, M_CS: rope cos/sin rows [T][64] */   /* M_NCB: hidden/32 (0 = 96); MODE 10: TE ffn test (rms+gate/up q4a swiglu + down q8 + residual) */   /* M_MODE: 0 DiT block, 1 text-refiner block (L buffers pre-filled with the bias tile by the host, LoRA-A GEMMs skipped), 2 text projection (x32 += gate*(text16 * Wp + bias)) */
++       M_NTOK, M_NVALID, M_STOP, M_NW, M_REL, M_FIRST, M_MODE, M_NCB, M_FMT, M_ROWS, M_CS, M_WOFF, M_MOD, M_NMETA };   /* M_WOFF: byte offset of this pack inside the weights buffer */   /* MODE 20: TE delta-net layer, 21: TE full-attention layer (pack = header table + matrices + f32 vectors), M_ROWS: fp32 row scratch, M_CS: rope cos/sin rows [T][64] */   /* M_NCB: hidden/32 (0 = 96); MODE 10: TE ffn test (rms+gate/up q4a swiglu + down q8 + residual) */   /* M_MODE: 0 DiT block, 1 text-refiner block (L buffers pre-filled with the bias tile by the host, LoRA-A GEMMs skipped), 2 text projection (x32 += gate*(text16 * Wp + bias)) */
 +/* byte offsets inside one blkNN.bin (see anima/moss/export_moss.py): q8 tile records 1152 B per 32x32 tile, [nb][kb'] with LoRA-B rows appended (kb' = kb + 4) */
++/* Matrix tile shapes (from blk.c gemm_run_geo K/N):
++     W_Q/K/V/O [120 nb][124 kb]   qkv: K=DIM+128, geo ldw=NCB+4
++     W_UG      [640 nb][124 kb]   up_gate: N=2*10240=20480, geo ldw=NCB+4
++     W_DN      [120 nb][320 kb]   down: geo=0 -> kb=10240/32=320, no LoRA pad
++     W_A*      LoRA-A placeholders (nolora=1, never read) */
 +#define W_Q 0u
 +#define W_K 17141760u
 +#define W_V 34283520u
 +#define W_O 51425280u
 +#define W_UG 68567040u
 +#define W_DN 159989760u
-+#define W_AQKV 204779520u
-+#define W_AO 206438400u
-+#define W_AUG 206991360u
-+#define W_ADN 207544320u
++#define W_AQKV 204226560u
++#define W_AO 205885440u
++#define W_AUG 206438400u
++#define W_ADN 206991360u
 +/* W_GAIN f32 layout (all offsets 32-float aligned):
 +     [0:128]      q_norm weight / sqrt(128)   -> k_rmsrope gain
 +     [128:256]    k_norm weight               -> k_rmsrope gain
@@ -557,8 +565,8 @@ new file mode 100644
 +     [7936:11776] ffn_norm1 weight (3840)     -> FFN input RMSNorm
 +     [11776:15616] ffn_norm2 weight (3840)    -> FFN OUTPUT RMSNorm (Z-Image only)
 +     pad to 16384 floats */
-+#define W_GAIN 209018880u
-+#define W_TOTAL 209084416u
++#define W_GAIN 208465920u
++#define W_TOTAL 208531456u
 +
 +/* Qwen3.5 layer pack header (first 4096 bytes): int32 off[8], fmt[8], nb[8], kb[8], voff; matrices in order. delta: qkv, z, ab, out, gu, dn; full: q, kv, o, gu, dn */
 +typedef struct { int off[8], fmt[8], nb[8], kb[8], voff; } te_hdr_t;
