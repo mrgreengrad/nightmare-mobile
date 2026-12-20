@@ -32,6 +32,10 @@ echo "::endgroup::"
 echo "::group::qairt-converter (FP16=$FP16 QUANT=$QUANT)"
 if [ "$FP16" = "1" ] && [ -z "$QUANT" ]; then
   qairt-converter --onnx_no_simplification --input_network "$N.onnx" --output_path "$N.dlc" --float_bitwidth 16
+elif [ -n "$QUANT" ]; then
+  # Quantisation starts from an fp32 DLC. preserve_io_datatype keeps the graph's z/img tensors fp32 so
+  # vaerun's host-side fp32 memcpy still works (only the internal layers are int8/int16).
+  qairt-converter --onnx_no_simplification --input_network "$N.onnx" --output_path "$N.dlc" --preserve_io_datatype z img
 else
   # Quantisation starts from an fp32 DLC; an fp32 context alone still triggers the fp16 feature request.
   qairt-converter --onnx_no_simplification --input_network "$N.onnx" --output_path "$N.dlc"
@@ -46,10 +50,10 @@ if [ -n "$QUANT" ]; then
   echo "$PWD/$N.onnx.z.bin" > calib.txt
   if [ "$QUANT" = "w8a16" ]; then
     qairt-quantizer --input_dlc "$N.dlc" --output_dlc "${N}_int.dlc" --input_list calib.txt \
-      --act_bitwidth 16 --weights_bitwidth 8 --bias_bitwidth 32
+      --act_bitwidth 16 --weights_bitwidth 8 --bias_bitwidth 32 --preserve_io_datatype
   elif [ "$QUANT" = "w8a8" ]; then
     qairt-quantizer --input_dlc "$N.dlc" --output_dlc "${N}_int.dlc" --input_list calib.txt \
-      --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 32
+      --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 32 --preserve_io_datatype
   else
     echo "unknown QUANT=$QUANT" >&2; exit 1
   fi
