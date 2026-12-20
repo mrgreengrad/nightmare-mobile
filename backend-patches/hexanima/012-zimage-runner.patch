@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,481 @@
+@@ -0,0 +1,479 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -309,13 +309,13 @@ new file mode 100644
 +
 +static bool render_step(const std::string &root, int n, const std::string &packdir) {
 +  // read inputs
-+  std::vector<int> xs; if (!read_shape(root + "/x_" + std::to_string(n) + ".shape", xs)) return false;
++  std::vector<int> xs; if (!read_shape(root + "/x.shape", xs)) return false;
 +  // ggml order [W,H,C]; Z-Image latent [C=16][H][W]
 +  int W = xs[0], H = xs[1], C = xs[2];
-+  auto xb = readfile(root + "/x_" + std::to_string(n) + ".bin");
-+  auto tb = readfile(root + "/t_" + std::to_string(n) + ".bin");
-+  auto cb = readfile(root + "/ctx_" + std::to_string(n) + ".bin");
-+  std::vector<int> cs; read_shape(root + "/ctx_" + std::to_string(n) + ".shape", cs);
++  auto xb = readfile(root + "/x.bin");
++  auto tb = readfile(root + "/t.bin");
++  auto cb = readfile(root + "/ctx.bin");
++  std::vector<int> cs; read_shape(root + "/ctx.shape", cs);
 +  if (xb.empty() || tb.empty() || cb.empty()) return false;
 +  const f32 sigma = ((const f32 *)tb.data())[0];
 +  int nTxt = cs.size() >= 2 ? cs[0] : (int)(cb.size() / (CAP_DIM * 4));
@@ -455,8 +455,8 @@ new file mode 100644
 +    });
 +  }
 +
-+  writefile(root + "/v_" + std::to_string(n) + ".bin", v.data(), v.size() * 4);
-+  FILE *d = fopen((root + "/done_" + std::to_string(n)).c_str(), "w"); if (d) fclose(d);
++  writefile(root + "/v.bin", v.data(), v.size() * 4);
++  FILE *d = fopen((root + "/done").c_str(), "w"); if (d) fclose(d);
 +  return true;
 +}
 +
@@ -472,13 +472,11 @@ new file mode 100644
 +  std::string root = argc > 3 ? argv[3] : "/data/local/tmp/zimage/req";
 +  fprintf(stderr, "zimagerun pack=%s root=%s\n", packdir.c_str(), root.c_str());
 +  int next = 0;
++  std::string ready_p = root + "/ready", done_p = root + "/done";
 +  while (true) {
-+    char done[512]; snprintf(done, sizeof done, "%s/done_%d", root.c_str(), next);
-+    if (access(done, F_OK) == 0) { next++; continue; }
-+    char ready[512]; snprintf(ready, sizeof ready, "%s/ready_%d", root.c_str(), next);
-+    if (access(ready, F_OK) == 0) {
-+      if (!render_step(root, next, packdir)) fprintf(stderr, "render_step %d failed\n", next);
-+      next++;
++    if (access(ready_p.c_str(), F_OK) == 0) {
++      unlink(ready_p.c_str());   // consume request before writing output
++      if (!render_step(root, next++, packdir)) fprintf(stderr, "render_step failed\n");
 +    } else usleep(2000);
 +  }
 +  mega_close(g_h);
