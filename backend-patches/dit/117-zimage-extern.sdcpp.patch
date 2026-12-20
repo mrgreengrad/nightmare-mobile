@@ -1,0 +1,196 @@
+diff --git a/src/model/diffusion/zimage_extern.hpp b/src/model/diffusion/zimage_extern.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/model/diffusion/zimage_extern.hpp
+@@ -0,0 +1,171 @@
++// Nightmare dit/117 — Z-Image-Turbo DiT on HexAnima's v69 HMX kernels.
++// Mirrors dit/109 (AnimaExtern) but for ZImageRunner: sd.cpp keeps the Qwen3-4B
++// text encoder and the flow-Euler sampler; only the DiT forward goes to the
++// child `zimagerun` process (a HexAnima runner, run through the system linker).
++//
++// Protocol (zimage/zimagerun/zimagerun.cpp):
++//   env NM_ZIMAGE_EXTERN=/path/libzimagerun.so, NM_ZIMAGE_LINKER=/system/bin/linker64,
++//       NM_ZIMAGE_PACK=/path/pack (dit/blk00..33.bin + glue.bin), NM_ZIMAGE_WORK=/path/work
++//   stdin "load PACK" -> "loaded <s>"; request dir WORK/r*:
++//     sd.cpp writes x.bin(+.shape [W,H,C]), t.bin (scalar 1000-t), ctx.bin(+.shape [T,2560]), ready
++//     runner writes v.bin ([16,H,W] fp32 velocity) + done
++//
++// Enabled only when NM_ZIMAGE_EXTERN is set; otherwise the normal ggml graph runs.
++#pragma once
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <mutex>
++#include <string>
++#include <sys/stat.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <vector>
++#include "core/ggml_ext_endian.h"
++#include "core/util.h"
++
++extern char** environ;
++
++namespace ZImageExtern {
++
++struct Req {
++    std::string dir;
++    FILE *to = nullptr, *from = nullptr;
++    pid_t pid = -1;
++    std::mutex mu;
++};
++
++static Req S;
++static std::atomic<bool> S_live(false);
++
++static inline std::string env(const char* k) { const char* v = getenv(k); return v ? v : ""; }
++static inline bool enabled() { return !env("NM_ZIMAGE_EXTERN").empty(); }
++static double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
++
++static bool writef(const std::string& p, const void* d, size_t n) {
++    FILE* f = fopen(p.c_str(), "wb"); if (!f) return false;
++    bool ok = fwrite(d, 1, n, f) == n; fclose(f); return ok;
++}
++static bool write_shape(const std::string& p, const std::vector<int64_t>& d) {
++    FILE* f = fopen(p.c_str(), "w"); if (!f) return false;
++    for (size_t i = 0; i < d.size(); i++) fprintf(f, "%lld%s", (long long)d[i], i + 1 == d.size() ? "" : " ");
++    fclose(f); return true;
++}
++static std::string waitline(FILE* f, double timeout_ms = 60000) {
++    std::string s; char b[512];
++    double t0 = now_ms();
++    while (now_ms() - t0 < timeout_ms) {
++        if (!fgets(b, sizeof b, f)) break;
++        s += b; if (s.find('\n') != std::string::npos) break;
++    }
++    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
++    return s;
++}
++
++// spawn zimagerun (through the linker) with the pack + ADSP env.
++static bool spawn(Req& r) {
++    const std::string exe = env("NM_ZIMAGE_EXTERN");
++    const std::string linker = env("NM_ZIMAGE_LINKER");
++    const std::string pack = env("NM_ZIMAGE_PACK");
++    const std::string work = env("NM_ZIMAGE_WORK");
++    const std::string adsp = env("NM_ZIMAGE_ADSP");
++    if (exe.empty() || pack.empty() || work.empty()) {
++        LOG_ERROR("zimage extern: NM_ZIMAGE_EXTERN/PACK/WORK must be set");
++        return false;
++    }
++    r.dir = work;
++    mkdir(work.c_str(), 0777);
++    // clear old request dirs
++    for (int i = 0; i < 64; i++) {
++        char p[512]; snprintf(p, sizeof p, "%s/r%d", work.c_str(), i);
++        // leave dirs; runner uses monotonic n inside ROOT
++    }
++    int pin[2], pout[2];
++    if (pipe(pin) || pipe(pout)) return false;
++    pid_t pid = fork();
++    if (pid == 0) {
++        dup2(pin[0], STDIN_FILENO); dup2(pout[1], STDOUT_FILENO); dup2(pout[1], STDERR_FILENO);
++        close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]);
++        if (!adsp.empty()) setenv("ADSP_LIBRARY_PATH", adsp.c_str(), 1);
++        std::vector<char*> av;
++        if (!linker.empty()) av.push_back((char*)linker.c_str());
++        av.push_back((char*)exe.c_str());
++        av.push_back((char*)pack.c_str());
++        av.push_back((char*)"--serve");
++        av.push_back((char*)work.c_str());
++        av.push_back(nullptr);
++        execve(av[0], av.data(), environ);
++        _exit(127);
++    }
++    close(pin[0]); close(pout[1]);
++    r.to = fdopen(pin[1], "w"); r.from = fdopen(pout[0], "r"); r.pid = pid;
++    setvbuf(r.to, nullptr, _IOLBF, 0);
++    std::string line = waitline(r.from);
++    if (line.find("ready") == std::string::npos) {
++        LOG_ERROR("zimage extern: runner did not start (%s)", line.c_str());
++        kill(pid, SIGKILL); return false;
++    }
++    return true;
++}
++
++static bool ensure_runner() {
++    std::lock_guard<std::mutex> lk(S.mu);
++    if (S_live && S.pid > 0 && kill(S.pid, 0) == 0) return true;
++    S_live = false;
++    if (!spawn(S)) return false;
++    S_live = true;
++    return true;
++}
++
++// One DiT call: write inputs, wait for v.bin, return velocity.
++// x: [C,H,W] fp32 (ggml order [W,H,C] in ne[0..2]); timesteps: 1 scalar (1000-t);
++// context: [T,2560] fp32 (Qwen3-4B hidden, already cap-normalized? no — raw).
++static bool call_dit(const sd::Tensor<float>& x, const sd::Tensor<float>& timesteps,
++                     const sd::Tensor<float>& context, sd::Tensor<float>& out) {
++    if (!ensure_runner()) return false;
++    const int W = (int)x.ne[0], H = (int)x.ne[1], C = (int)x.ne[2];
++    const int T = context.ne[1] > 0 ? (int)context.ne[1] : (int)context.ne[0];
++    const std::string d = S.dir;
++    if (!writef(d + "/x.bin", x.data(), (size_t)x.numel() * 4) ||
++        !write_shape(d + "/x.shape", {W, H, C}) ||
++        !writef(d + "/t.bin", timesteps.data(), (size_t)timesteps.numel() * 4) ||
++        !writef(d + "/ctx.bin", context.data(), (size_t)context.numel() * 4) ||
++        !write_shape(d + "/ctx.shape", {T, 2560})) {
++        LOG_ERROR("zimage extern: cannot write inputs to %s", d.c_str()); return false;
++    }
++    // clear previous outputs and signal ready
++    unlink((d + "/v.bin").c_str()); unlink((d + "/done").c_str());
++    FILE* rd = fopen((d + "/ready").c_str(), "w"); if (rd) fclose(rd);
++    // wait for done
++    double t0 = now_ms();
++    while (access((d + "/done").c_str(), F_OK) != 0) {
++        if (now_ms() - t0 > 600000) { LOG_ERROR("zimage extern: DiT timed out"); return false; }
++        usleep(2000);
++    }
++    FILE* f = fopen((d + "/v.bin").c_str(), "rb");
++    if (!f) { LOG_ERROR("zimage extern: no velocity"); return false; }
++    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
++    if (n != (long)C * H * W * 4) { fclose(f); LOG_ERROR("zimage extern: short velocity %ld", n); return false; }
++    out = sd::Tensor<float>({C, H, W});
++    size_t got = fread(out.data(), 4, (size_t)C * H * W, f); fclose(f);
++    unlink((d + "/done").c_str()); unlink((d + "/ready").c_str());
++    return got == (size_t)C * H * W;
++}
++
++// Entry point called from ZImageRunner::compute — signature matches the ggml path.
++inline sd::Tensor<float> compute(const sd::Tensor<float>& x,
++                                 const sd::Tensor<float>& timesteps,
++                                 const sd::Tensor<float>& context) {
++    sd::Tensor<float> out;
++    if (!call_dit(x, timesteps, context, out)) {
++        LOG_ERROR("zimage extern: DiT call failed; killing runner for a clean retry next picture");
++        if (S.pid > 0) kill(S.pid, SIGKILL);
++        S_live = false;
++    }
++    return out;
++}
++
++}  // namespace ZImageExtern
+diff --git a/src/model/diffusion/z_image.hpp b/src/model/diffusion/z_image.hpp
+--- a/src/model/diffusion/z_image.hpp
++++ b/src/model/diffusion/z_image.hpp
+@@ -12,6 +12,7 @@
+ #include "model/common/ggml_block.hpp"
+ #include "model/diffusion/flux.hpp"
+ #include "model/diffusion/mmdit.hpp"
++#include "model/diffusion/zimage_extern.hpp"
+ #include "model/diffusion/model.hpp"
+ #include "model_loader.h"
+ 
+@@ -675,4 +676,8 @@ namespace ZImage {
+             GGML_ASSERT(diffusion_params.x != nullptr);
+             GGML_ASSERT(diffusion_params.timesteps != nullptr);
++            if (ZImageExtern::enabled()) {  // Nightmare dit/117: DiT on HexAnima v69 HMX kernels
++                return ZImageExtern::compute(*diffusion_params.x, *diffusion_params.timesteps,
++                                             tensor_or_empty(diffusion_params.context));
++            }
+             static const std::vector<sd::Tensor<float>> empty_ref_latents;
+             return compute(n_threads,
