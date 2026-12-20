@@ -50,6 +50,9 @@ skel hexagon/mega dsp/anima73 hyb73
 skel moss/hexagon/mega dsp/moss v69
 # The MOSS tree has a v73 drain only once backend-patches/hexanima carries it (docs/HEXANIMA-V69.md §8 Q10).
 if grep -q "__HEXAGON_ARCH__ >= 73\|__HEXAGON_ARCH__ < 73" /hx/moss/hexagon/mega/hmxacc.S; then skel moss/hexagon/mega dsp/moss73 hyb73; fi
+# Z-Image tree: 30 heads / hidden 3840 / FFN 10240 / output-norm, ported from the MOSS tree.
+# Kernel-only build for now (the runner is a separate module); this validates the DSP skel compiles.
+skel zimage/hexagon/mega dsp/zimage v69
 
 # ---- arm64 executables ------------------------------------------------------------------------------------------
 CXX="$A/aarch64-linux-android31-clang++ -std=c++17 -O3 -march=armv8.2-a+fp16+dotprod -static-libstdc++"
