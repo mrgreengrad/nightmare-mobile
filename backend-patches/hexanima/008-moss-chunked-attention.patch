@@ -1,0 +1,201 @@
+diff --git a/moss/hexagon/mega/blk.c b/moss/hexagon/mega/blk.c
+--- a/moss/hexagon/mega/blk.c
++++ b/moss/hexagon/mega/blk.c
+@@ -54,11 +54,125 @@
+ typedef struct { const u16 *S; u16 *P; int nkb; const HVX_Vector *km; } sm_t;
+ static void p_softmax(void *a, int i, int n) { sm_t *p = (sm_t *)a; k_softmax2p(p->S, p->P, p->nkb, g_et, g_scr + 8 * i, i * 16 / n, (i + 1) * 16 / n, p->km); }
+ 
++typedef struct { const u16 *k, *v, *q; u16 *o; u16 *KTc, *Vc, *Qb; int kb0, nkc, C, h, withV, s0, nqb; } cl_t;
++static void p_cl_load(void *a, int idx, int n) {
++  cl_t *p = (cl_t *)a;
++  for (int i = idx; i < p->nkc; i += n) {
++    const int kb = p->kb0 + i;
++    for (int j = 0; j < 4; j++) k_transpose_tile(p->k + ((size_t)kb * NCB + p->h * 4 + j) * T16, p->KTc + ((size_t)i * 4 + j) * T16);
++    if (p->withV) for (int j = 0; j < 4; j++) vcp(p->Vc + ((size_t)j * p->C + i) * T16, p->v + ((size_t)kb * NCB + p->h * 4 + j) * T16, 2048);
++  }
++}
++static void p_cq_load(void *a, int idx, int n) { cl_t *p = (cl_t *)a; for (int s = idx; s < p->nqb; s += n) vcp(p->Qb + (size_t)s * 4 * T16, p->q + ((size_t)(p->s0 + s) * NCB + p->h * 4) * T16, 8192); }
++static void p_cq_flush(void *a, int idx, int n) { cl_t *p = (cl_t *)a; for (int s = idx; s < p->nqb; s += n) vcp(p->o + ((size_t)(p->s0 + s) * NCB + p->h * 4) * T16, p->Qb + (size_t)s * 4 * T16, 8192); }
++typedef struct { const u16 *S; u16 *P; int nkc; HVX_Vector *mx; const HVX_Vector *km; } rm_t;
++static void p_rowmax(void *a, int i, int n) { rm_t *p = (rm_t *)a; k_rowmax_chunk(p->S, p->nkc, i * 16 / n, (i + 1) * 16 / n, p->km, p->mx); }
++static void p_smfix(void *a, int i, int n) { rm_t *p = (rm_t *)a; k_softmax_fixed(p->S, p->P, p->nkc, g_et, g_scr + 8 * i, i * 16 / n, (i + 1) * 16 / n, p->km, p->mx); }
++static size_t attn_plain_bytes(int nq, int nkb) { return ((size_t)13 * nkb + (size_t)4 * nq + 5) * 2048; }
++static int g_force_c = 0, g_force_q = 0;   /* test overrides of C / QB (0 = automatic) */
++static u16 g_km[64] __attribute__((aligned(128)));
++static void attn_chunked(const u16 *q, const u16 *k, const u16 *v, u16 *o, int nq, int nkv, int nvalid, uint8_t *vt) {
++  const int nkb = nkv / 32, hdt = 4;
++  /* 008: last-key-tile mask, same as the plain path (MOSS masks invalid keys of the last tile) */
++  const int nv8 = nvalid - (nkb - 1) * 32; const HVX_Vector *km8 = 0;
++  if (nv8 < 32) { for (int l = 0; l < 64; l++) g_km[l] = (l >> 1) >= nv8 ? 0xFFFF : 0; km8 = (const HVX_Vector *)g_km; }
++  /* backend-patches/hexanima/006: was 6.5 MB with tables at 7.7 MB; keep 1 MB headroom below the tables. */
++  const size_t BUDGET = g_vt_size - 0x150000u;   /* 6.65 MB on 8 MB, 2.65 MB on 4 MB */
++  int C = nkb < 128 ? nkb : 128; if (g_force_c > 0 && g_force_c < C) C = g_force_c;
++  while (C > 8 && (size_t)C * (4 + hdt + hdt + 1) * 2048 > BUDGET / 2) C = (C + 1) / 2;
++  const size_t chunkB = (size_t)C * (4 + hdt + hdt + 1) * 2048 + (size_t)(hdt + 1) * 2048, perSlab = (size_t)hdt * 2048 + (size_t)(hdt + 1) * 4096 + 2048;
++  int QB = (int)((BUDGET - chunkB) / perSlab); if (QB > 64) QB = 64; if (QB > nq) QB = nq; if (g_force_q > 0 && g_force_q < QB) QB = g_force_q; if (QB < 1) QB = 1;
++  u16 *KTc = (u16 *)vt, *Vc = KTc + (size_t)C * hdt * T16, *Qb = Vc + (size_t)C * (hdt + 1) * T16, *Sb[2], *Pb[2];
++  Sb[0] = Qb + (size_t)QB * hdt * T16; Sb[1] = Sb[0] + (size_t)C * T16; Pb[0] = Sb[1] + (size_t)C * T16; Pb[1] = Pb[0] + (size_t)C * T16;
++  u16 *Ob = Pb[1] + (size_t)C * T16; HVX_Vector *Oacc = (HVX_Vector *)(((uintptr_t)(Ob + (size_t)(hdt + 1) * T16) + 127) & ~(uintptr_t)127); HVX_Vector *MX = Oacc + (size_t)QB * (hdt + 1) * 32;
++  for (size_t i = 0; i < (size_t)C * T16; i++) Vc[(size_t)hdt * C * T16 + i] = 0x3C00;   /* ones column (row sums through P*V) */
++  const HVX_Vector neginf = Q6_Vh_vsplat_R(0xFBFF);
++  for (int h = 0; h < NHEAD; h++) {
++    for (int s0 = 0; s0 < nq; s0 += QB) {
++      const int nqb = nq - s0 < QB ? nq - s0 : QB;
++      cl_t cl = {k, v, q, o, KTc, Vc, Qb, 0, 0, C, h, 0, s0, nqb};
++      pool_run(p_cq_load, &cl);
++      for (int i = 0; i < nqb * 16; i++) MX[i] = neginf;
++      for (int pass = 0; pass < 2; pass++) {
++        for (int c0 = 0; c0 < nkb; c0 += C) {
++          const int nkc = nkb - c0 < C ? nkb - c0 : C;
++          cl.kb0 = c0; cl.nkc = nkc; cl.withV = pass; pool_run(p_cl_load, &cl);
++          for (int s = 0; s <= nqb; s++) {
++            const int b = s & 1; rm_t rm = {Sb[b], Pb[b], nkc, MX + (size_t)s * 16, km8};
++            rm_t pr = {Sb[(s - 1) & 1], 0, nkc, MX + (size_t)(s > 0 ? s - 1 : 0) * 16, km8};
++            if (pass == 0) {
++              if (s > 0) pool_start(p_rowmax, &pr);
++              if (s < nqb) for (int nb = 0; nb < nkc; nb++) { hmx_acc((uint8_t *)(Qb + (size_t)s * hdt * T16), (hdt << 11) | 0x7C, (uint8_t *)(KTc + (size_t)nb * hdt * T16), (hdt << 11) - 1); hmx_store((uint8_t *)(Sb[b] + (size_t)nb * T16), 0); }
++              if (s > 0) pool_wait();
++            } else {
++              if (s < nqb) for (int nb = 0; nb < nkc; nb++) { hmx_acc((uint8_t *)(Qb + (size_t)s * hdt * T16), (hdt << 11) | 0x7C, (uint8_t *)(KTc + (size_t)nb * hdt * T16), (hdt << 11) - 1); hmx_store((uint8_t *)(Sb[b] + (size_t)nb * T16), 0); }
++              if (s < nqb) pool_start(p_smfix, &rm);
++              if (s > 0) {   /* P*V for slab s-1 while the workers run the softmax of slab s */
++                const u16 *P = Pb[(s - 1) & 1];
++                for (int j = 0; j < hdt + 1; j++) {
++                  for (int k0 = 0; k0 < nkc; k0 += 32) { int cc = nkc - k0 < 32 ? nkc - k0 : 32; hmx_acc((uint8_t *)(P + (size_t)k0 * T16), (cc << 11) | 0x7C, (uint8_t *)(Vc + ((size_t)j * C + k0) * T16), (cc << 11) - 1); }
++                  hmx_store((uint8_t *)(Ob + (size_t)j * T16), 0);
++                  k_acc_tile(Oacc + ((size_t)(s - 1) * (hdt + 1) + j) * 32, Ob + (size_t)j * T16, c0 == 0);
++                }
++              }
++              if (s < nqb) pool_wait();
++            }
++          }
++        }
++      }
++      for (int s = 0; s < nqb; s++) k_final_acc(Qb + (size_t)s * hdt * T16, Oacc + (size_t)s * (hdt + 1) * 32, hdt);
++      pool_run(p_cq_flush, &cl);
++    }
++  }
++}
++
+ static uint64_t g_acc[8];
+ #define PC() HAP_perf_get_time_us()
+-static u16 g_km[64] __attribute__((aligned(128)));
++static void attn_plain(const u16 *q, const u16 *k, const u16 *v, u16 *o, int nq, int nkv, uint8_t *vt) {
++  const int nkb = nkv / 32;
++  u16 *KT = (u16 *)vt, *Vw = KT + (size_t)4 * nkb * T16, *Qh = Vw + (size_t)5 * nkb * T16;           /* Qh also receives O */
++  u16 *Sb[2], *Pb[2]; Sb[0] = Qh + (size_t)nq * 4 * T16; Sb[1] = Sb[0] + (size_t)nkb * T16; Pb[0] = Sb[1] + (size_t)nkb * T16; Pb[1] = Pb[0] + (size_t)nkb * T16;
++  u16 *Ob = Pb[1] + (size_t)nkb * T16;                                                                  /* 5 tiles: 4 + sum */
++  for (size_t i = 0; i < (size_t)nkb * T16; i++) Vw[(size_t)4 * nkb * T16 + i] = 0x3C00;               /* ones n-block */
++  for (int h = 0; h < NHEAD; h++) {
++    ah_t a = {k, v, q, o, nkb, h, nq, KT, Vw, Qh};
++    uint64_t c0 = PC(); pool_run(p_attn_setup, &a); g_acc[0] += PC() - c0;
++    for (int s = 0; s <= nq; s++) {
++      const int b = s & 1;
++      uint64_t c1 = PC();
++      if (s < nq) {
++        for (int nb = 0; nb < nkb; nb++) {
++          hmx_acc((uint8_t *)(Qh + (size_t)s * 4 * T16), (4 << 11) | 0x7C, (uint8_t *)(KT + (size_t)nb * 4 * T16), (4 << 11) - 1);
++          hmx_store((uint8_t *)(Sb[b] + (size_t)nb * T16), 0);
++        }
++      }
++      g_acc[1] += PC() - c1;
++      sm_t sm = {Sb[b], Pb[b], nkb};
++      uint64_t c2 = PC();
++      if (s < nq) pool_start(p_softmax, &sm);
++      if (s > 0) {   /* PV for slab s-1 while the workers run softmax(s) */
++        const u16 *P = Pb[(s - 1) & 1];
++        for (int j = 0; j < 5; j++) {
++          for (int k0 = 0; k0 < nkb; k0 += 32) { int c = nkb - k0 < 32 ? nkb - k0 : 32; hmx_acc((uint8_t *)(P + (size_t)k0 * T16), (c << 11) | 0x7C, (uint8_t *)(Vw + ((size_t)j * nkb + k0) * T16), (c << 11) - 1); }
++          hmx_store((uint8_t *)(Ob + (size_t)j * T16), 0);
++        }
++        uint64_t c3 = PC(); g_acc[2] += c3 - c2;
++        k_rowscale_sum(Ob, 4, Ob + (size_t)4 * T16);
++        g_acc[3] += PC() - c3;
++        vcp(Qh + (size_t)(s - 1) * 4 * T16, Ob, 4 * 2048);   /* O replaces the (already consumed) Q slab */
++      }
++      uint64_t c4 = PC(); if (s < nq) pool_wait(); g_acc[4] += PC() - c4;
++    }
++    uint64_t c5 = PC(); pool_run(p_attn_flush, &a); g_acc[5] += PC() - c5;
++  }
++}
++
++
+ static void attn_run(const u16 *q, const u16 *k, const u16 *v, u16 *o, int nq, int nkv, int nvalid, uint8_t *vt) {
+   const int nkb = nkv / 32;
++  /* 008: chunk the K/V stream when the plain attention table would overflow VTCM
++     (e.g. 1024²: nkb=129, table 4.5 MB > 4 MB; 512×768: nkb=50, table 1.8 MB fits). */
++  if (((size_t)13 * nkb + (size_t)4 * nq + 5) * 2048 > VT_TAB - 65536) { attn_chunked(q, k, v, o, nq, nkv, nvalid, vt); return; }
+   const int nv = nvalid - (nkb - 1) * 32;   /* valid keys in the last tile */
+   const HVX_Vector *km = 0;
+   if (nv < 32) { for (int l = 0; l < 64; l++) g_km[l] = (l >> 1) >= nv ? 0xFFFF : 0; km = (const HVX_Vector *)g_km; }
+diff --git a/moss/hexagon/mega/kern.c b/moss/hexagon/mega/kern.c
+--- a/moss/hexagon/mega/kern.c
++++ b/moss/hexagon/mega/kern.c
+@@ -562,3 +562,55 @@
+     }
+   }
+ }
++
++/* 008: chunked-attention helpers, ported from the Anima tree (identical HVX layouts). */
++void k_rowmax_chunk(const uint16_t *S, int nkb, int p0, int p1, const HVX_Vector *kmask, HVX_Vector *mx) {
++  const HVX_Vector *sv = (const HVX_Vector *)S; const HVX_Vector neginf = Q6_Vh_vsplat_R(0xFBFF);
++  for (int p = p0; p < p1; p++) {
++    if (kmask) { HVX_Vector *lv = (HVX_Vector *)&sv[(size_t)(nkb - 1) * 16 + p]; const HVX_Vector km_ = kmask[0]; *lv = Q6_V_vor_VV(Q6_V_vand_VV(*lv, Q6_V_vnot_V(km_)), Q6_V_vand_VV(neginf, km_)); }
++    HVX_Vector m = sv[p];
++    for (int cb = 1; cb < nkb; cb++) m = Q6_Vhf_vmax_VhfVhf(m, sv[cb * 16 + p]);
++    for (int r = 64; r >= 4; r >>= 1) m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, r));
++    mx[p] = Q6_Vhf_vmax_VhfVhf(mx[p], m);
++  }
++}
++/* like k_softmax2p, but the row max comes from mx[p] (the max over ALL keys of the row, from k_rowmax_chunk) */
++void k_softmax_fixed(const uint16_t *S, uint16_t *P, int nkb, const uint16_t *et, HVX_Vector *scratch, int p0, int p1, const HVX_Vector *kmask, const HVX_Vector *mx) {
++  const HVX_Vector *sv = (const HVX_Vector *)S; HVX_Vector *pv = (HVX_Vector *)P;
++  const HVX_Vector mask = Q6_Vh_vsplat_R(0x7FFF);
++  const HVX_Vector neginf = Q6_Vh_vsplat_R(0xFBFF);
++  for (int p = p0; p < p1; p++) {
++    if (kmask) { HVX_Vector *lv = (HVX_Vector *)&sv[(size_t)(nkb - 1) * 16 + p]; const HVX_Vector km_ = kmask[0]; *lv = Q6_V_vor_VV(Q6_V_vand_VV(*lv, Q6_V_vnot_V(km_)), Q6_V_vand_VV(neginf, km_)); }
++    const HVX_Vector m = mx[p];
++    int cb = 0;
++    for (; cb + 8 <= nkb; cb += 8) {
++      for (int u = 0; u < 8; u++) {
++        const HVX_Vector d = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(sv[(cb + u) * 16 + p], m));
++        Q6_vgather_ARMVh(scratch + u, (uint32_t)et, TAB_BYTES - 1, Q6_Vh_vasl_VhR(Q6_V_vand_VV(d, mask), 1));
++      }
++      for (int u = 0; u < 8; u++) pv[(cb + u) * 16 + p] = scratch[u];
++    }
++    for (; cb < nkb; cb++) {
++      const HVX_Vector d = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(sv[cb * 16 + p], m));
++      pv[cb * 16 + p] = gather_tab(et, Q6_Vh_vasl_VhR(Q6_V_vand_VV(d, mask), 1), scratch);
++    }
++  }
++}
++/* acc (32 vectors: fp32 rows 2p / 2p+1 of the tile) = (first ? 0 : acc) + the fp16 tile t16 */
++void k_acc_tile(HVX_Vector *acc, const uint16_t *t16, int first) {
++  const HVX_Vector *ts = (const HVX_Vector *)t16;
++  for (int p = 0; p < 16; p++) {
++    const HVX_VectorPair w = widen_hf(ts[p]);
++    if (first) { acc[2 * p] = QF2SF(Q6_V_lo_W(w)); acc[2 * p + 1] = QF2SF(Q6_V_hi_W(w)); }
++    else { acc[2 * p] = QF2SF(Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_lo_W(w), acc[2 * p])); acc[2 * p + 1] = QF2SF(Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_hi_W(w), acc[2 * p + 1])); }
++  }
++}
++/* O (nt fp16 tiles) = acc tiles / (row sums = acc tile nt): the end of k_rowscale_sum, from the fp32 accumulators */
++void k_final_acc(uint16_t *O, const HVX_Vector *acc, int nt) {
++  HVX_Vector *v = (HVX_Vector *)O; const HVX_Vector *sm = acc + 32 * nt;
++  for (int p = 0; p < 16; p++) {
++    const HVX_Vector ra = recip_sf(sm[2 * p]), rb = recip_sf(sm[2 * p + 1]);
++    for (int t = 0; t < nt; t++)
++      v[t * 16 + p] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(MULSF(acc[t * 32 + 2 * p + 1], rb), MULSF(acc[t * 32 + 2 * p], ra)));
++  }
++}
+diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
+--- a/moss/hexagon/mega/kern.h
++++ b/moss/hexagon/mega/kern.h
+@@ -49,3 +49,8 @@
+ void te_delta(const float *qkv, const float *ab, const float *z, float *out, const float *A, const float *dtb, const float *nw, int T, int idx, int n);
+ void te_attn_prep(float *q, float *k, const float *wq, const float *wk, const float *cs, int T, int idx, int n);
+ void te_attn(const float *q, const float *kv, float *out, int T, int idx, int n);
++/* 008: chunked-attention helpers (ported from the Anima tree) */
++void k_rowmax_chunk(const uint16_t *S, int nkb, int p0, int p1, const HVX_Vector *kmask, HVX_Vector *mx);
++void k_softmax_fixed(const uint16_t *S, uint16_t *P, int nkb, const uint16_t *exp_tab, HVX_Vector *scratch, int p0, int p1, const HVX_Vector *kmask, const HVX_Vector *mx);
++void k_acc_tile(HVX_Vector *acc, const uint16_t *t16, int first);
++void k_final_acc(uint16_t *O, const HVX_Vector *acc, int nt);
