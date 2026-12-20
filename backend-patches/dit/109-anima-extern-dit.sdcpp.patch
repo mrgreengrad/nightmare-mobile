@@ -29,7 +29,7 @@ new file mode 100644
 index 0000000..8eb4861
 --- /dev/null
 +++ b/src/model/diffusion/anima_extern.hpp
-@@ -0,0 +1,328 @@
+@@ -0,0 +1,335 @@
 +#ifndef __SD_MODEL_DIFFUSION_ANIMA_EXTERN_HPP__
 +#define __SD_MODEL_DIFFUSION_ANIMA_EXTERN_HPP__
 +
@@ -253,6 +253,13 @@ index 0000000..8eb4861
 +                                     const sd::Tensor<int32_t>& t5_ids,
 +                                     const sd::Tensor<float>& t5_weights) {
 +        std::lock_guard<std::mutex> g(lock());
++        // Nightmare 2026-12-20: a fresh picture starts at t=1.0. The HexAnima megarun DSP process
++        // (animad's 3 workers) accumulates state across pictures in --pipe mode: the 2nd picture on the
++        // same process runs the HMX kernels slower (3.4s -> 4.7s/step) and returns PURE NOISE even with
++        // bit-identical inputs (verified: st_ctx.raw / ctx_0.bin hashes match). Killing animad here makes
++        // every picture start with a brand-new megarun/DSP state -- the same as the app's own one-shot
++        // model, and what an explicit `hexanima force_on` reset did. Cost: chain ready 0.2s.
++        if (timesteps.data()[0] > 0.99f && child().pid > 0) stop();
 +        if (x.empty() || timesteps.empty() || context.empty() || t5_ids.empty()) {
 +            LOG_ERROR("anima extern: an input is missing (x %d, t %d, context %d, ids %d)",
 +                      (int)!x.empty(), (int)!timesteps.empty(), (int)!context.empty(), (int)!t5_ids.empty());
