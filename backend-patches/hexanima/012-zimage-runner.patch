@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,530 @@
+@@ -0,0 +1,539 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -437,7 +437,16 @@ new file mode 100644
 +    if (!g_blk[0].p || !g_blk[1].p) { fprintf(stderr, "rpcmem alloc blk buffers failed\n"); return false; }
 +    g_packdir = packdir;
 +  }
-+  Buf blob = make_buf(L.total, true); memset(blob.p, 0, L.total);
++  // ⚠ Create the pinned activation blob ONCE. Re-making it every step leaked one
++  // fastrpc mapping per step (mapped climbed 97→291→388 MB until fastrpc_mmap
++  // returned errno=2/ENOENT). Reuse across steps and just zero the scratch area.
++  static Buf g_blob;
++  if (!g_blob.p || g_blob.sz < L.total) {
++    if (g_blob.p) unmap_buf(g_blob);
++    g_blob = make_buf(L.total, true);
++    if (!g_blob.p) { fprintf(stderr, "rpcmem alloc blob failed (size=%zu)\n", L.total); return false; }
++  }
++  Buf &blob = g_blob; memset(blob.p, 0, L.total);
 +
 +  // rope tables: text (0,0,t) and image (y,x,0)
 +  f32 *cosT = (f32 *)(blob.p + L.meta[M_COS]), *sinT = (f32 *)(blob.p + L.meta[M_SIN]);
