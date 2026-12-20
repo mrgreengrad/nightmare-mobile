@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,549 @@
+@@ -0,0 +1,572 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -132,6 +132,15 @@ new file mode 100644
 +    return it->second;  // will still throw on missing, but stderr names the key first
 +  }
 +};
++
++// ------------------------------------------------------------------ numeric debug dump
++static std::string g_dump;      // ZIMAGE_DUMP dir; dump step 0 only
++static bool g_dump_step = false;
++static void dump_file(const char *name, const void *p, size_t n) {
++  if (!g_dump_step) return;
++  FILE *f = fopen((g_dump + "/" + name).c_str(), "wb");
++  if (f) { fwrite(p, 1, n, f); fclose(f); }
++}
 +
 +// ------------------------------------------------------------------ activation blob layout
 +struct Layout { int meta[M_NMETA]; size_t total; };
@@ -357,13 +366,22 @@ new file mode 100644
 +    }
 +    meta[M_FIRST] = bi == 0 ? 1 : 0; meta[M_REL] = bi + 1 == (int)blocks.size() ? 1 : 0;
 +    sync_clean(blob);
-+    return call_block(meta, w, blob, mod) == 0;
++    if (!call_block(meta, w, blob, mod)) {
++      char nm[64];
++      snprintf(nm, sizeof nm, "x_%02d.bin", pk);
++      dump_file(nm, blob.p + meta[M_X], (size_t)ntok * DIM * 4);
++      snprintf(nm, sizeof nm, "mod_%02d.bin", pk);
++      dump_file(nm, mod, 6 * DIM * 4);
++      return true;
++    }
++    return false;
 +  });
 +  sync_inval(blob);
 +  x32_to_rows((const f32 *)(blob.p + L.meta[M_X]), ntok, DIM, rows, ns);
 +}
 +
 +static bool render_step(const std::string &root, int n, const std::string &packdir) {
++  g_dump_step = !g_dump.empty() && n == 0;
 +  // read inputs
 +  std::vector<int> xs; if (!read_shape(root + "/x.shape", xs)) return false;
 +  // ggml order [W,H,C]; Z-Image latent [C=16][H][W]
@@ -481,6 +499,10 @@ new file mode 100644
 +  memcpy(seq.data(), txt.data(), (size_t)(nTxt + nTxtPad) * DIM * 4);
 +  memcpy(seq.data() + (size_t)(nTxt + nTxtPad) * DIM, img.data(), (size_t)nImgPadded * DIM * 4);
 +  make_rope(Hl, Wl, nTxt, nImg, ntok, cosT, sinT);   // full sequence: txt (0,0,t) + img (y,x,0)
++  dump_file("seq_in.bin", seq.data(), (size_t)ntok * DIM * 4);
++  dump_file("t_emb.bin", t_emb, sizeof t_emb);
++  dump_file("cos.bin", cosT, (size_t)(ntok / 32) * 2048 * 4);
++  dump_file("sin.bin", sinT, (size_t)(ntok / 32) * 2048 * 4);
 +  sync_clean(blob);
 +  {
 +    std::vector<int> bl; std::vector<bool> ad;
@@ -525,6 +547,7 @@ new file mode 100644
 +  setvbuf(stdout, nullptr, _IOLBF, 0);
 +  // Diagnostics: tee stderr to a file the harness can read (pipe stderr is swallowed by the engine hook).
 +  { const char *lg = getenv("ZIMAGE_RUNNER_LOG"); if (lg) { FILE *lf = fopen(lg, "w"); if (lf) { dup2(fileno(lf), STDERR_FILENO); fclose(lf); } } }
++  { const char *dd = getenv("ZIMAGE_DUMP"); if (dd) { g_dump = dd; mkdir(g_dump.c_str(), 0777); } }
 +  rpcmem_init();
 +  struct remote_rpc_control_unsigned_module ud = {CDSP_DOMAIN_ID, 1};
 +  remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &ud, sizeof ud);
