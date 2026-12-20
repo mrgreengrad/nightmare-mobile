@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,479 @@
+@@ -0,0 +1,481 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -462,6 +462,8 @@ new file mode 100644
 +
 +int main(int argc, char **argv) {
 +  setvbuf(stdout, nullptr, _IOLBF, 0);
++  // Diagnostics: tee stderr to a file the harness can read (pipe stderr is swallowed by the engine hook).
++  { const char *lg = getenv("ZIMAGE_RUNNER_LOG"); if (lg) { FILE *lf = fopen(lg, "w"); if (lf) { dup2(fileno(lf), STDERR_FILENO); fclose(lf); } } }
 +  rpcmem_init();
 +  struct remote_rpc_control_unsigned_module ud = {CDSP_DOMAIN_ID, 1};
 +  remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &ud, sizeof ud);
