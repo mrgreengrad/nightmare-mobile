@@ -1,0 +1,495 @@
+diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
+new file mode 100644
+--- /dev/null
++++ b/zimage/zimagerun/zimagerun.cpp
+@@ -0,0 +1,481 @@
++// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
++//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
++//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
++//   cap_embedder, t_embedder, 3D RoPE, adaLN modulation, 30 HMX blocks and final_layer.
++//
++// Protocol (request directory, like animad --serve):
++//   zimagerun PACKDIR --serve ROOT
++//   sd.cpp writes ROOT/x_<n>.bin (+.shape [W,H,C]), ROOT/t_<n>.bin (sigma),
++//            ROOT/ctx_<n>.bin (+.shape [T,2560]), ROOT/ready_<n>
++//   runner writes  ROOT/v_<n>.bin (f32 [16,H,W]) and ROOT/done_<n>
++//   PACKDIR: glue.bin (small model weights, BF16) + dit/blk00..blk29.bin (q8 packs)
++//
++// This is a staged implementation: stage 2 validates the block pipeline with a
++// synthetic context; stage 3 wires the real sd.cpp TE/sampler.
++#include <algorithm>
++#include <fcntl.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <iostream>
++#include <map>
++#include <mutex>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <vector>
++extern "C" {
++#include "rpcmem.h"
++#include "remote.h"
++#include "mega.h"
++}
++#include "blk_meta.h"
++
++typedef float f32;
++static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
++static size_t up4k(size_t x) { return (x + 4095) & ~(size_t)4095; }
++
++// Z-Image config
++static const int DIM = 3840, NHEAD = 30, HEAD_DIM = 128, FFN = 10240;
++static const int NL = 30, IN_CH = 16, PATCH = 2, CAP_DIM = 2560, ADA_DIM = 256;
++static const int SEQ_MULTI = 32;
++static const size_t BLK_PACK = 208531456;   // W_TOTAL from blk_meta.h
++
++template <class F> static void par_for(int n, F f) {
++  int nt = n < 4 ? n : 4; if (nt < 2) { for (int i = 0; i < n; i++) f(i); return; }
++  std::vector<std::thread> th;
++  for (int t = 0; t < nt; t++) th.emplace_back([&, t] { for (int i = t; i < n; i += nt) f(i); });
++  for (auto &x : th) x.join();
++}
++
++// ------------------------------------------------------------------ rpcmem buffers (from mossrun)
++struct dma_buf_sync_ { unsigned long long flags; };
++#define DMA_BUF_IOCTL_SYNC_ _IOW('b', 0, dma_buf_sync_)
++struct Buf { uint8_t *p = nullptr; int fd = -1; size_t sz = 0; bool mapped = false, pinned = false; unsigned long long use = 0; };
++static std::vector<Buf *> g_all; static size_t g_mapped = 0; static unsigned long long g_tick = 0; static const size_t MAP_BUDGET = 1400u << 20;
++static bool map_buf(Buf &b) {
++  b.use = ++g_tick; if (b.mapped) return true;
++  while (g_mapped + b.sz > MAP_BUDGET) {
++    Buf *v = nullptr; for (Buf *x : g_all) if (x->mapped && !x->pinned && (!v || x->use < v->use)) v = x;
++    if (!v) break; fastrpc_munmap(CDSP_DOMAIN_ID, v->fd, v->p, 0); v->mapped = false; g_mapped -= v->sz;
++  }
++  if (fastrpc_mmap(CDSP_DOMAIN_ID, b.fd, b.p, 0, b.sz, FASTRPC_MAP_FD)) { fprintf(stderr, "fastrpc_mmap %zu failed\n", b.sz); return false; }
++  b.mapped = true; g_mapped += b.sz; return true;
++}
++static void unmap_buf(Buf &b) { if (b.mapped) { fastrpc_munmap(CDSP_DOMAIN_ID, b.fd, b.p, 0); b.mapped = false; g_mapped -= b.sz; } }
++static Buf make_buf(size_t sz, bool pin = false) {
++  Buf b; b.sz = sz; b.p = (uint8_t *)rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, sz);
++  if (!b.p) { fprintf(stderr, "rpcmem_alloc %zu failed\n", sz); return b; }
++  b.fd = rpcmem_to_fd(b.p); b.pinned = pin; if (pin && !map_buf(b)) { b.p = nullptr; }
++  g_all.push_back(&b); return b;
++}
++static void sync_clean(const Buf &b) { dma_buf_sync_ s = {(1ull << 2) | 3}; ioctl(b.fd, DMA_BUF_IOCTL_SYNC_, &s); }
++static void sync_inval(const Buf &b) { dma_buf_sync_ s = {(0ull << 2) | 3}; ioctl(b.fd, DMA_BUF_IOCTL_SYNC_, &s); }
++static bool writefile(const std::string &p, const void *d, size_t n) { FILE *f = fopen(p.c_str(), "wb"); if (!f) return false; bool ok = fwrite(d, 1, n, f) == n; fclose(f); return ok; }
++static std::vector<uint8_t> readfile(const std::string &p) {
++  FILE *f = fopen(p.c_str(), "rb"); if (!f) return {};
++  fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
++  std::vector<uint8_t> b(n); if (n && fread(b.data(), 1, n, f) != (size_t)n) b.clear(); fclose(f); return b;
++}
++static bool read_shape(const std::string &p, std::vector<int> &d) {
++  FILE *f = fopen(p.c_str(), "r"); if (!f) return false; long long v;
++  while (fscanf(f, "%lld", &v) == 1) d.push_back((int)v); fclose(f); return !d.empty();
++}
++
++// ------------------------------------------------------------------ BF16 helpers
++static f32 bf16_to_f32(uint16_t h) {
++  uint32_t u = (uint32_t)h << 16; f32 f; memcpy(&f, &u, 4); return f;
++}
++
++// ------------------------------------------------------------------ small model weights (glue.bin)
++// Layout: a simple header with named tensors, each BF16. Produced by export_zimage_glue.py.
++struct Glue {
++  std::map<std::string, std::vector<f32>> t;
++  bool load(const std::string &p) {
++    auto b = readfile(p); if (b.size() < 8) return false;
++    if (memcmp(b.data(), "ZGL1", 4)) return false;
++    int n; memcpy(&n, b.data() + 4, 4);
++    size_t o = 8;
++    for (int i = 0; i < n; i++) {
++      if (o + 48 > b.size()) return false;
++      char name[40] = {0}; memcpy(name, b.data() + o, 39); o += 40;
++      int nd, dims[4]; memcpy(&nd, b.data() + o, 4); o += 4;
++      memcpy(dims, b.data() + o, 16); o += 16;
++      uint32_t cnt; memcpy(&cnt, b.data() + o, 4); o += 4;
++      size_t nbytes = (size_t)cnt * 2; if (o + nbytes > b.size()) return false;
++      std::vector<f32> v(cnt);
++      const uint16_t *src = (const uint16_t *)(b.data() + o);
++      for (uint32_t j = 0; j < cnt; j++) v[j] = bf16_to_f32(src[j]);
++      o += nbytes;
++      t[name] = std::move(v);
++    }
++    return true;
++  }
++  const std::vector<f32> &get(const std::string &k) const { return t.at(k); }
++};
++
++// ------------------------------------------------------------------ activation blob layout
++struct Layout { int meta[M_NMETA]; size_t total; };
++static Layout make_layout(int ntok) {
++  Layout L; memset(&L, 0, sizeof L); const size_t ns = ntok / 32; size_t off = 0;
++  struct E { int id; size_t b; } ent[] = {
++    {M_X, (size_t)ntok * DIM * 4}, {M_COS, ns * 8192}, {M_SIN, ns * 8192},
++    {M_H, (size_t)ntok * DIM * 2}, {M_Q, (size_t)ntok * DIM * 2}, {M_K, (size_t)ntok * DIM * 2},
++    {M_V, (size_t)ntok * DIM * 2}, {M_O, (size_t)ntok * DIM * 2}, {M_T, (size_t)ntok * DIM * 2},
++    {M_MID, (size_t)ntok * FFN * 2}, {M_ROWS, 4096}, {M_CS, (size_t)ntok * 64 * 4},
++    {M_LQ, ns * 12 * 2048}, {M_LO, ns * 4 * 2048}, {M_LU, ns * 4 * 2048}, {M_LD, ns * 4 * 2048},
++  };
++  for (auto &e : ent) { L.meta[e.id] = (int)off; off += up4k(e.b); }
++  L.total = off; return L;
++}
++
++// ------------------------------------------------------------------ CPU small-model ops
++static void rms_norm(const f32 *x, f32 *y, const std::vector<f32> &w, int n, f32 eps = 1e-5f) {
++  f32 ss = 0; for (int i = 0; i < n; i++) ss += x[i] * x[i];
++  f32 inv = 1.0f / sqrtf(ss / n + eps);
++  par_for(n < 512 ? 1 : 4, [&](int t) { (void)t; for (int i = 0; i < n; i++) y[i] = x[i] * inv * w[i]; });
++}
++// y = W x + b, W row-major [out][in]
++static void linear(const f32 *x, f32 *y, const std::vector<f32> &W, const std::vector<f32> &b, int in, int out) {
++  par_for(out < 32 ? 1 : out, [&](int o) {
++    f32 s = b.empty() ? 0 : b[o];
++    const f32 *w = W.data() + (size_t)o * in;
++    for (int i = 0; i < in; i++) s += w[i] * x[i];
++    y[o] = s;
++  });
++}
++
++// ------------------------------------------------------------------ 3D RoPE tables
++// Token layout matches seq: first nTxt text tokens (0,0,t), then nImg image tokens (y,x,0).
++// axes_dim {32,48,48}, theta 256. H,W = image latent grid; W>=1.
++static void make_rope(int H, int W, int nTxt, int nImg, int ntok, f32 *cosT, f32 *sinT) {
++  const int axes[3] = {32, 48, 48}; const f32 theta = 256.0f;
++  f32 freq[3][24]; int half[3] = {16, 24, 24};
++  for (int a = 0; a < 3; a++) for (int j = 0; j < half[a]; j++)
++    freq[a][j] = powf(theta, -2.0f * j / axes[a]);
++  std::vector<f32> pe((size_t)ntok * 64, 0);
++  auto fill = [&](int tk, int iy, int ix, int it) {
++    int off = 0;
++    for (int a = 0; a < 3; a++) {
++      f32 pos = a == 0 ? iy : a == 1 ? ix : it;
++      for (int j = 0; j < half[a]; j++) pe[(size_t)tk * 64 + off + j] = pos * freq[a][j];
++      off += half[a];
++    }
++  };
++  for (int t = 0; t < nTxt; t++) fill(t, 0, 0, t);
++  for (int i = 0; i < nImg; i++) fill(nTxt + i, i / W, i % W, 0);
++  // cos/sin per slab tile [slab][2 cb][32 rows][32 cols] fp32 — 2 tiles per 64-dim half
++  memset(cosT, 0, (size_t)ntok / 32 * 8192 * 4); memset(sinT, 0, (size_t)ntok / 32 * 8192 * 4);
++  for (int s = 0; s < ntok / 32; s++) for (int r = 0; r < 32; r++) {
++    int tk = s * 32 + r;
++    for (int d = 0; d < 64; d++) {
++      f32 c = cosf(pe[(size_t)tk * 64 + d]), sn = sinf(pe[(size_t)tk * 64 + d]);
++      // split-half kernel expects cosT[slab][j=0/1][r][d%32]; d in [0,64)
++      int j = d / 32, col = d % 32;
++      cosT[((size_t)s * 2 + j) * 1024 + r * 32 + col] = c;
++      sinT[((size_t)s * 2 + j) * 1024 + r * 32 + col] = sn;
++    }
++  }
++}
++
++// ------------------------------------------------------------------ request handling
++static remote_handle64 g_h = 0;
++static Glue g_glue;                 // small model weights, loaded once
++static Buf *g_blk = nullptr;        // 34 DiT pack buffers (rpcmem, mapped on demand)
++static const int NBLOCK = 34;
++
++static int call_block(int *meta, Buf &w, Buf &blob, const f32 *mod) {
++  int times[32], rc = 0;
++  if (!map_buf(w)) return -1;
++  int r = mega_block(g_h, meta, M_NMETA, w.fd, blob.fd, (const uint8_t *)mod, 6 * DIM * 4, times, 32, &rc);
++  if (r || rc) { fprintf(stderr, "mega_block r=0x%x rc=%d\n", r, rc); return -1; }
++  return 0;
++}
++
++// sinusoidal timestep embedding -> [256]
++static void timestep_embedding(f32 t, f32 *out, int dim = 256, int max_period = 10000) {
++  int half = dim / 2;
++  for (int i = 0; i < half; i++) {
++    f32 freq = powf((f32)max_period, -2.0f * i / half);
++    f32 v = t * freq;
++    out[i] = cosf(v); out[half + i] = sinf(v);
++  }
++}
++
++// t_embedder: timestep_embedding(256) -> mlp0(1024)+silu -> mlp2(256)
++static void t_embed(f32 sigma, f32 *out) {
++  f32 te[256], h[1024];
++  timestep_embedding(sigma, te);
++  linear(te, h, g_glue.get("t_embedder.mlp.0.weight"), g_glue.get("t_embedder.mlp.0.bias"), 256, 1024);
++  for (int i = 0; i < 1024; i++) h[i] = h[i] / (1.0f + expf(-h[i]));  // silu
++  linear(h, out, g_glue.get("t_embedder.mlp.2.weight"), g_glue.get("t_embedder.mlp.2.bias"), 1024, 256);
++}
++
++// Build the 6-slot modulation [6][DIM] for a block:
++//   [shift_a=0, scale_a, gate_a=tanh(gate_msa), shift_f=0, scale_f, gate_f=tanh(gate_mlp)]
++// adaln_w [15360,256], adaln_b [15360]; t_emb [256]. For context refiner (no adaLN),
++// pass adaln_w empty -> identity mod [0,0,1,0,0,1].
++static void build_mod(const std::vector<f32> *adaln_w, const std::vector<f32> *adaln_b,
++                      const f32 *t_emb, f32 *mod) {
++  const int S = DIM;
++  f32 m[15360];
++  if (!adaln_w) {
++    for (int i = 0; i < 6 * S; i++) mod[i] = 0;
++    for (int j = 0; j < S; j++) { mod[2 * S + j] = 1.0f; mod[5 * S + j] = 1.0f; }
++    return;
++  }
++  linear(t_emb, m, *adaln_w, *adaln_b, ADA_DIM, 4 * DIM);
++  // chunk 4: scale_msa=m[0:S], gate_msa=m[S:2S], scale_mlp=m[2S:3S], gate_mlp=m[3S:4S]
++  for (int j = 0; j < S; j++) {
++    mod[j] = 0;                                  // shift_a
++    mod[S + j] = m[j];                            // scale_a
++    mod[2 * S + j] = tanhf(m[S + j]);             // gate_a (tanh done on host)
++    mod[3 * S + j] = 0;                           // shift_f
++    mod[4 * S + j] = m[2 * S + j];                // scale_f
++    mod[5 * S + j] = tanhf(m[3 * S + j]);         // gate_f
++  }
++}
++
++// Convert [out,in] fp32 rows (row-major) into fp32 x32 tiles [slab][cb][32][32].
++// row = 32*s + r, col = 32*cb + c -> tile[((s*NCB)+cb)*1024 + r*32 + c]
++static void rows_to_x32(const f32 *rows, int nrow, int cols, f32 *x32, int ns) {
++  const int ncb = cols / 32;
++  par_for(ns, [&](int s) {
++    for (int cb = 0; cb < ncb; cb++) {
++      f32 *tile = x32 + ((size_t)s * ncb + cb) * 1024;
++      for (int r = 0; r < 32; r++) {
++        int row = s * 32 + r;
++        if (row < nrow) memcpy(tile + r * 32, rows + (size_t)row * cols + cb * 32, 128);
++        else memset(tile + r * 32, 0, 128);
++      }
++    }
++  });
++}
++static void x32_to_rows(const f32 *x32, int nrow, int cols, f32 *rows, int ns) {
++  const int ncb = cols / 32;
++  par_for(ns, [&](int s) {
++    for (int cb = 0; cb < ncb; cb++) {
++      const f32 *tile = x32 + ((size_t)s * ncb + cb) * 1024;
++      for (int r = 0; r < 32; r++) {
++        int row = s * 32 + r;
++        if (row < nrow) memcpy(rows + (size_t)row * cols + cb * 32, tile + r * 32, 128);
++      }
++    }
++  });
++}
++
++// Run a contiguous set of blocks on `rows` [ntok][DIM] in place.
++// blocks: list of pack indices; use_adaLN[i] selects mod (false = context refiner identity).
++static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &use_ada,
++                       f32 *rows, int ntok, const f32 *t_emb, const Layout &L,
++                       Buf &blob) {
++  int ns = ntok / 32;
++  int meta[M_NMETA]; for (int i = 0; i < M_NMETA; i++) meta[i] = L.meta[i];
++  meta[M_NW] = 3; meta[M_NCB] = 120; meta[M_MODE] = 1;   // nolora
++  meta[M_NTOK] = ntok; meta[M_NVALID] = ntok;
++  rows_to_x32(rows, ntok, DIM, (f32 *)(blob.p + L.meta[M_X]), ns);
++  for (size_t bi = 0; bi < blocks.size(); bi++) {
++    int pk = blocks[bi];
++    f32 mod[6 * DIM];
++    bool ada = bi < use_ada.size() ? use_ada[bi] : true;
++    if (ada) {
++      std::string sw = "adaLN." + std::to_string(pk) + ".weight";
++      std::string sb = "adaLN." + std::to_string(pk) + ".bias";
++      build_mod(&g_glue.get(sw), &g_glue.get(sb), t_emb, mod);
++    } else {
++      build_mod(nullptr, nullptr, t_emb, mod);
++    }
++    meta[M_FIRST] = bi == 0 ? 1 : 0; meta[M_REL] = bi + 1 == blocks.size() ? 1 : 0;
++    sync_clean(blob);
++    if (call_block(meta, g_blk[pk], blob, mod)) { fprintf(stderr, "block %d failed\n", pk); break; }
++  }
++  sync_inval(blob);
++  x32_to_rows((const f32 *)(blob.p + L.meta[M_X]), ntok, DIM, rows, ns);
++}
++
++static bool render_step(const std::string &root, int n, const std::string &packdir) {
++  // read inputs
++  std::vector<int> xs; if (!read_shape(root + "/x_" + std::to_string(n) + ".shape", xs)) return false;
++  // ggml order [W,H,C]; Z-Image latent [C=16][H][W]
++  int W = xs[0], H = xs[1], C = xs[2];
++  auto xb = readfile(root + "/x_" + std::to_string(n) + ".bin");
++  auto tb = readfile(root + "/t_" + std::to_string(n) + ".bin");
++  auto cb = readfile(root + "/ctx_" + std::to_string(n) + ".bin");
++  std::vector<int> cs; read_shape(root + "/ctx_" + std::to_string(n) + ".shape", cs);
++  if (xb.empty() || tb.empty() || cb.empty()) return false;
++  const f32 sigma = ((const f32 *)tb.data())[0];
++  int nTxt = cs.size() >= 2 ? cs[0] : (int)(cb.size() / (CAP_DIM * 4));
++  int Hl = H / PATCH, Wl = W / PATCH, nImg = Hl * Wl;
++  int N = nImg + nTxt, ntok = (N + SEQ_MULTI - 1) / SEQ_MULTI * SEQ_MULTI;
++
++  // t_embedder -> [256]
++  f32 t_emb[256]; t_embed(sigma, t_emb);
++
++  // cap_embedder: txt [nTxt][2560] -> [nTxt][3840] (RMSNorm then Linear)
++  std::vector<f32> txt((size_t)ntok * DIM, 0);   // padded to ntok (text at front)
++  {
++    const f32 *ctx = (const f32 *)cb.data();
++    const auto &cw0 = g_glue.get("cap_embedder.0.weight");   // RMSNorm weight [2560]
++    const auto &cw1 = g_glue.get("cap_embedder.1.weight");   // [3840,2560]
++    const auto &cb1 = g_glue.get("cap_embedder.1.bias");
++    std::vector<f32> normed((size_t)nTxt * CAP_DIM);
++    par_for(nTxt < 32 ? 1 : nTxt, [&](int t) {
++      if (t >= nTxt) return;
++      const f32 *row = ctx + (size_t)t * CAP_DIM;
++      f32 ss = 0; for (int i = 0; i < CAP_DIM; i++) ss += row[i] * row[i];
++      f32 inv = 1.0f / sqrtf(ss / CAP_DIM + 1e-5f);
++      f32 *out = normed.data() + (size_t)t * CAP_DIM;
++      for (int i = 0; i < CAP_DIM; i++) out[i] = row[i] * inv * cw0[i];
++    });
++    par_for(nTxt < 32 ? 1 : nTxt, [&](int t) {
++      if (t >= nTxt) return;
++      linear(normed.data() + (size_t)t * CAP_DIM, txt.data() + (size_t)t * DIM, cw1, cb1, CAP_DIM, DIM);
++    });
++  }
++  // text pad tokens: cap_pad_token for positions [nTxt, nTxt_pad)
++  {
++    const auto &pad = g_glue.get("cap_pad_token");
++    int nTxtPad = (nTxt % SEQ_MULTI == 0) ? 0 : (SEQ_MULTI - nTxt % SEQ_MULTI);
++    for (int j = 0; j < nTxtPad; j++)
++      memcpy(txt.data() + (size_t)(nTxt + j) * DIM, pad.data(), DIM * 4);
++  }
++
++  // x_embedder: img latent [C][H][W] patch 2x2 -> [nImg][64] -> [nImg][3840]
++  std::vector<f32> img((size_t)ntok * DIM, 0);   // padded to ntok (img at front, length nImg)
++  {
++    const f32 *lat = (const f32 *)xb.data();     // [C][H][W] row-major, ggml order [W,H,C]
++    const auto &xw = g_glue.get("x_embedder.weight"), &xbias = g_glue.get("x_embedder.bias");
++    std::vector<f32> patch((size_t)nImg * 64);
++    par_for(nImg < 32 ? 1 : nImg, [&](int t) {
++      if (t >= nImg) return;
++      int iy = t / Wl, ix = t % Wl;
++      f32 *p = patch.data() + (size_t)t * 64;
++      int k = 0;
++      for (int py = 0; py < 2; py++) for (int px = 0; px < 2; px++) for (int c = 0; c < C; c++) {
++        int y = iy * 2 + py, x = ix * 2 + px;
++        p[k++] = lat[(size_t)c * H * W + (size_t)y * W + x];
++      }
++    });
++    par_for(nImg < 32 ? 1 : nImg, [&](int t) {
++      if (t >= nImg) return;
++      linear(patch.data() + (size_t)t * 64, img.data() + (size_t)t * DIM, xw, xbias, 64, DIM);
++    });
++    const auto &pad = g_glue.get("x_pad_token");
++    int nImgPad = (nImg % SEQ_MULTI == 0) ? 0 : (SEQ_MULTI - nImg % SEQ_MULTI);
++    for (int j = 0; j < nImgPad; j++)
++      memcpy(img.data() + (size_t)(nImg + j) * DIM, pad.data(), DIM * 4);
++  }
++
++  // blob: use the larger ntok (text and img each padded to their own multiple of 32)
++  int nTxtPad = (nTxt % SEQ_MULTI == 0) ? 0 : (SEQ_MULTI - nTxt % SEQ_MULTI);
++  int nImgPadded = nImg + ((nImg % SEQ_MULTI == 0) ? 0 : (SEQ_MULTI - nImg % SEQ_MULTI));
++  int ntokMax = std::max(ntok, std::max(nTxt + nTxtPad, nImgPadded));
++  Layout L = make_layout(ntokMax);
++  if (!g_blk) {
++    g_blk = new Buf[NBLOCK];
++    for (int i = 0; i < NBLOCK; i++) {
++      char p[512]; snprintf(p, sizeof p, "%s/dit/blk%02d.bin", packdir.c_str(), i);
++      g_blk[i] = make_buf(BLK_PACK);
++      FILE *f = fopen(p, "rb");
++      if (!f || fread(g_blk[i].p, 1, BLK_PACK, f) != BLK_PACK) { fprintf(stderr, "cannot load %s\n", p); return false; }
++      if (f) fclose(f);
++    }
++  }
++  Buf blob = make_buf(L.total, true); memset(blob.p, 0, L.total);
++
++  // rope tables: text (0,0,t) and image (y,x,0)
++  f32 *cosT = (f32 *)(blob.p + L.meta[M_COS]), *sinT = (f32 *)(blob.p + L.meta[M_SIN]);
++
++  // context refiner x2 on txt (no adaLN), token count = nTxt+nTxtPad
++  {
++    int nctx = nTxt + nTxtPad;
++    make_rope(1, 1, nctx, 0, nctx, cosT, sinT);   // text-only: (0,0,t)
++    sync_clean(blob);
++    std::vector<int> bl = {30, 31}; std::vector<bool> ad = {false, false};
++    run_blocks(bl, ad, txt.data(), nctx, t_emb, L, blob);
++  }
++  // noise refiner x2 on img (with adaLN), token count = nImgPadded
++  {
++    make_rope(Hl, Wl, 0, nImg, nImgPadded, cosT, sinT);   // image-only: (y,x,0)
++    sync_clean(blob);
++    std::vector<int> bl = {32, 33}; std::vector<bool> ad = {true, true};
++    run_blocks(bl, ad, img.data(), nImgPadded, t_emb, L, blob);
++  }
++  // concat txt + img -> [ntok][DIM]
++  std::vector<f32> seq((size_t)ntok * DIM, 0);
++  memcpy(seq.data(), txt.data(), (size_t)(nTxt + nTxtPad) * DIM * 4);
++  memcpy(seq.data() + (size_t)(nTxt + nTxtPad) * DIM, img.data(), (size_t)nImgPadded * DIM * 4);
++  make_rope(Hl, Wl, nTxt, nImg, ntok, cosT, sinT);   // full sequence: txt (0,0,t) + img (y,x,0)
++  sync_clean(blob);
++  {
++    std::vector<int> bl; std::vector<bool> ad;
++    for (int i = 0; i < 30; i++) { bl.push_back(i); ad.push_back(true); }
++    run_blocks(bl, ad, seq.data(), ntok, t_emb, L, blob);
++  }
++
++  // final layer: on img part of seq [nTxtPad+nTxt .. +nImg]
++  std::vector<f32> v((size_t)C * H * W, 0);
++  {
++    const f32 *imgseq = seq.data() + (size_t)(nTxt + nTxtPad) * DIM;
++    const auto &nfin = g_glue.get("final_layer.adaLN_modulation.1.weight");
++    const auto &nfb = g_glue.get("final_layer.adaLN_modulation.1.bias");
++    const auto &lin_w = g_glue.get("final_layer.linear.weight"), &lin_b = g_glue.get("final_layer.linear.bias");
++    f32 c[256], scale[DIM], normed[DIM], modded[DIM], out64[64];
++    // FinalLayer: c = silu(t_emb); scale = adaLN_modulation_1(c); x = modulate(norm_final(x), scale); linear(x)
++    for (int i = 0; i < 256; i++) c[i] = t_emb[i] / (1.0f + expf(-t_emb[i]));
++    linear(c, scale, nfin, nfb, 256, DIM);
++    par_for(nImg < 32 ? 1 : nImg, [&](int t) {
++      if (t >= nImg) return;
++      const f32 *row = imgseq + (size_t)t * DIM;
++      f32 ss = 0; for (int i = 0; i < DIM; i++) ss += row[i] * row[i];
++      f32 inv = 1.0f / sqrtf(ss / DIM + 1e-6f);   // LayerNorm eps
++      for (int i = 0; i < DIM; i++) normed[i] = row[i] * inv;
++      for (int i = 0; i < DIM; i++) modded[i] = normed[i] * (1.0f + scale[i]);
++      linear(modded, out64, lin_w, lin_b, DIM, 64);
++      // unpatchify: token t -> (iy=t/Wl, ix=t%Wl), 2x2 patch x 16 channels
++      int iy = t / Wl, ix = t % Wl, k = 0;
++      for (int py = 0; py < 2; py++) for (int px = 0; px < 2; px++) for (int ch = 0; ch < C; ch++) {
++        int y = iy * 2 + py, x = ix * 2 + px;
++        v[(size_t)ch * H * W + (size_t)y * W + x] = out64[k++] * -1.0f;   // z_image.forward scales output by -1
++      }
++    });
++  }
++
++  writefile(root + "/v_" + std::to_string(n) + ".bin", v.data(), v.size() * 4);
++  FILE *d = fopen((root + "/done_" + std::to_string(n)).c_str(), "w"); if (d) fclose(d);
++  return true;
++}
++
++int main(int argc, char **argv) {
++  setvbuf(stdout, nullptr, _IOLBF, 0);
++  rpcmem_init();
++  struct remote_rpc_control_unsigned_module ud = {CDSP_DOMAIN_ID, 1};
++  remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &ud, sizeof ud);
++  if (mega_open(mega_URI CDSP_DOMAIN, &g_h)) { fprintf(stderr, "mega_open failed\n"); return 1; }
++  printf("ready\n");
++  // argv: PACKDIR --serve ROOT
++  std::string packdir = argc > 1 ? argv[1] : "";
++  std::string root = argc > 3 ? argv[3] : "/data/local/tmp/zimage/req";
++  fprintf(stderr, "zimagerun pack=%s root=%s\n", packdir.c_str(), root.c_str());
++  int next = 0;
++  while (true) {
++    char done[512]; snprintf(done, sizeof done, "%s/done_%d", root.c_str(), next);
++    if (access(done, F_OK) == 0) { next++; continue; }
++    char ready[512]; snprintf(ready, sizeof ready, "%s/ready_%d", root.c_str(), next);
++    if (access(ready, F_OK) == 0) {
++      if (!render_step(root, next, packdir)) fprintf(stderr, "render_step %d failed\n", next);
++      next++;
++    } else usleep(2000);
++  }
++  mega_close(g_h);
++  return 0;
++}
+
+diff --git a/moss/mossrun/mossrun.cpp b/moss/mossrun/mossrun.cpp
+--- a/moss/mossrun/mossrun.cpp
++++ b/moss/mossrun/mossrun.cpp
+@@ -1,3 +1,4 @@
+ // mossrun: MOSS-Image on the Hexagon NPU in one process.
++// (Z-Image runner lives in zimage/zimagerun/zimagerun.cpp; see patch 012.)
+ //   tokens -> Qwen3.5-9B text encoder (32 layers, HMX/HVX) -> text refiner -> DiT (42 blocks, 4-step rapid-moss sampler) -> VAE latent z
+ // The VAE (FLUX.2 decoder, QNN context) is run by vaerun on the z file written here.
