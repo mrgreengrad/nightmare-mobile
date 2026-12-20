@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,545 @@
+@@ -0,0 +1,549 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -185,7 +185,11 @@ new file mode 100644
 +  for (int t = 0; t < nTxt; t++) fill(t, 0, 0, t);
 +  for (int i = 0; i < nImg; i++) fill(nTxt + i, i / W, i % W, 0);
 +  // cos/sin per slab tile [slab][2 cb][32 rows][32 cols] fp32 — 2 tiles per 64-dim half
-+  memset(cosT, 0, (size_t)ntok / 32 * 8192 * 4); memset(sinT, 0, (size_t)ntok / 32 * 8192 * 4);
++  // One slab of cos/sin is 2*1024 floats = 8192 BYTES. The old *8192*4 memset
++  // smeared 4 slabs worth over M_SIN/M_H (harmless here only because the blocks
++  // rewrite those scratch areas), keep it sized to the actual table.
++  memset(cosT, 0, (size_t)(ntok / 32) * 2048 * 4);
++  memset(sinT, 0, (size_t)(ntok / 32) * 2048 * 4);
 +  for (int s = 0; s < ntok / 32; s++) for (int r = 0; r < 32; r++) {
 +    int tk = s * 32 + r;
 +    for (int d = 0; d < 64; d++) {
