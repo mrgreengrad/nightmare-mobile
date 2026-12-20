@@ -7,3 +7,4 @@
 005-moss-hmxv73-drain.patch
 006-vtcm-4mb-fallback.patch
 007-moss-vtcm-4mb-fallback.patch
+008-moss-chunked-attention.patch
