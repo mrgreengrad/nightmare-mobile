@@ -44,6 +44,15 @@ on:
       anima_quant:
         description: "Quantise the Anima decoder DLC (blank = none; w8a16 = int8 weights/int16 acts for fp16-less SoCs; w8a8)"
         default: ""
+      moss_vtcm_mb:
+        description: "VTCM MB for the MOSS decoder context (8 default; 4 for SM7475)"
+        default: "8"
+      moss_soc_model:
+        description: "soc_model for the MOSS decoder context (36 default; 0 for fp16-less SoCs)"
+        default: "36"
+      moss_quant:
+        description: "Quantise the MOSS decoder DLC (blank = none; w8a16/w8a8)"
+        default: ""
   push:
     branches: [hexanima-v69]
     paths:
@@ -69,6 +78,10 @@ env:
   ANIMA_VTCM: ${{ inputs.anima_vtcm_mb || '8' }}
   ANIMA_FP16: ${{ inputs.anima_fp16 || '1' }}
   ANIMA_QUANT: ${{ inputs.anima_quant || '' }}
+  # MOSS decoder context knobs for fp16-less SoCs (same recipe as Anima: vtcm 4 / soc 0 / w8a16).
+  MOSS_VTCM: ${{ inputs.moss_vtcm_mb || '8' }}
+  MOSS_SOC: ${{ inputs.moss_soc_model || '36' }}
+  MOSS_QUANT: ${{ inputs.moss_quant || '' }}
   # Anima's decoder weights: TAEHV taew2_1 (madebyollin/taehv, MIT) at the commit the app downloads (HexAnima.TAEW21).
   TAEW_URL: https://raw.githubusercontent.com/madebyollin/taehv/fa579a9a726b0a55951998d73e309bfdf0abd342/safetensors/taew2_1.safetensors
   TAEW_BYTES: "22642902"
@@ -169,7 +182,7 @@ jobs:
         run: |
           set -euo pipefail
           . ~/venv/bin/activate
-          bash engines/hexanima/build_vae_context.sh "$QAIRT_ROOT" "$RUNNER_TEMP/vae" "$RUNNER_TEMP/ctx" "$TILE"
+          bash engines/hexanima/build_vae_context.sh "$QAIRT_ROOT" "$RUNNER_TEMP/vae" "$RUNNER_TEMP/ctx" "$TILE" "$MOSS_VTCM" "$MOSS_SOC" "$MOSS_QUANT"
 
       # An fp32 DLC of the same ONNX on the SDK's x86 CPU backend against the fp32 torch output of the same z: proves the
       # converted graph (layout, GroupNorm, attention) before any phone. (The fp16 DLC is rejected by the CPU backend, run
