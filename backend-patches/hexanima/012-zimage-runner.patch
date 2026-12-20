@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,492 @@
+@@ -0,0 +1,529 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -199,8 +199,44 @@ new file mode 100644
 +// ------------------------------------------------------------------ request handling
 +static remote_handle64 g_h = 0;
 +static Glue g_glue;                 // small model weights, loaded once
-+static Buf *g_blk = nullptr;        // 34 DiT pack buffers (rpcmem, mapped on demand)
++static std::string g_packdir;       // where dit/blkNN.bin live
++// ⚠ Only TWO weight buffers, streamed (mossrun's model). Holding all 34 packs (6.8 GB) in
++// rpcmem made fastrpc_mmap fail after the first block (0x4e). A loader thread reads the next
++// pack into the free buffer while the DSP runs the current one.
++static Buf g_blk[2];
 +static const int NBLOCK = 34;
++
++static size_t read_into(const std::string &p, uint8_t *dst, size_t sz) {
++  FILE *f = fopen(p.c_str(), "rb"); if (!f) return 0;
++  size_t got = fread(dst, 1, sz, f); fclose(f); return got;
++}
++
++// Stream `files` through two buffers; call use(i, buf) for each while it is mapped.
++static bool stream_files(const std::vector<std::string> &files,
++                         const std::function<bool(int, Buf &)> &use) {
++  std::mutex mu; std::condition_variable cv; int ready = -1, freed = -2;
++  std::atomic<bool> fail(false); const int n = (int)files.size();
++  std::thread loader([&] {
++    for (int i = 0; i < n; i++) {
++      { std::unique_lock<std::mutex> lk(mu); cv.wait(lk, [&] { return freed >= i - 2; }); }
++      Buf &b = g_blk[i & 1];
++      size_t got = read_into(files[i], b.p, b.sz);
++      if (got != b.sz) { fprintf(stderr, "cannot read %s\n", files[i].c_str()); fail = true; }
++      else sync_clean(b);
++      { std::lock_guard<std::mutex> lk(mu); ready = i; } cv.notify_all();
++      if (fail) break;
++    }
++  });
++  bool ok = true;
++  for (int i = 0; i < n && ok; i++) {
++    { std::unique_lock<std::mutex> lk(mu); cv.wait(lk, [&] { return ready >= i || fail.load(); }); }
++    if (fail) { ok = false; break; }
++    if (!use(i, g_blk[i & 1])) ok = false;
++    { std::lock_guard<std::mutex> lk(mu); freed = i; } cv.notify_all();
++  }
++  { std::lock_guard<std::mutex> lk(mu); freed = 1 << 30; } cv.notify_all(); loader.join();
++  return ok;
++}
 +
 +static int call_block(int *meta, Buf &w, Buf &blob, const f32 *mod) {
 +  int times[32], rc = 0;
@@ -292,10 +328,15 @@ new file mode 100644
 +  meta[M_NW] = 3; meta[M_NCB] = 120; meta[M_MODE] = 1;   // nolora
 +  meta[M_NTOK] = ntok; meta[M_NVALID] = ntok;
 +  rows_to_x32(rows, ntok, DIM, (f32 *)(blob.p + L.meta[M_X]), ns);
-+  for (size_t bi = 0; bi < blocks.size(); bi++) {
++  std::vector<std::string> files;
++  for (int pk : blocks) {
++    char p[512]; snprintf(p, sizeof p, "%s/dit/blk%02d.bin", g_packdir.c_str(), pk);
++    files.push_back(p);
++  }
++  stream_files(files, [&](int bi, Buf &w) -> bool {
 +    int pk = blocks[bi];
 +    f32 mod[6 * DIM];
-+    bool ada = bi < use_ada.size() ? use_ada[bi] : true;
++    bool ada = bi < (int)use_ada.size() ? use_ada[bi] : true;
 +    if (ada) {
 +      std::string sw = "adaLN." + std::to_string(pk) + ".weight";
 +      std::string sb = "adaLN." + std::to_string(pk) + ".bias";
@@ -303,10 +344,10 @@ new file mode 100644
 +    } else {
 +      build_mod(nullptr, nullptr, t_emb, mod);
 +    }
-+    meta[M_FIRST] = bi == 0 ? 1 : 0; meta[M_REL] = bi + 1 == blocks.size() ? 1 : 0;
++    meta[M_FIRST] = bi == 0 ? 1 : 0; meta[M_REL] = bi + 1 == (int)blocks.size() ? 1 : 0;
 +    sync_clean(blob);
-+    if (call_block(meta, g_blk[pk], blob, mod)) { fprintf(stderr, "block %d failed\n", pk); break; }
-+  }
++    return call_block(meta, w, blob, mod) == 0;
++  });
 +  sync_inval(blob);
 +  x32_to_rows((const f32 *)(blob.p + L.meta[M_X]), ntok, DIM, rows, ns);
 +}
@@ -389,15 +430,11 @@ new file mode 100644
 +  int nImgPadded = nImg + ((nImg % SEQ_MULTI == 0) ? 0 : (SEQ_MULTI - nImg % SEQ_MULTI));
 +  int ntokMax = std::max(ntok, std::max(nTxt + nTxtPad, nImgPadded));
 +  Layout L = make_layout(ntokMax);
-+  if (!g_blk) {
-+    g_blk = new Buf[NBLOCK];
-+    for (int i = 0; i < NBLOCK; i++) {
-+      char p[512]; snprintf(p, sizeof p, "%s/dit/blk%02d.bin", packdir.c_str(), i);
-+      g_blk[i] = make_buf(BLK_PACK);
-+      FILE *f = fopen(p, "rb");
-+      if (!f || fread(g_blk[i].p, 1, BLK_PACK, f) != BLK_PACK) { fprintf(stderr, "cannot load %s\n", p); return false; }
-+      if (f) fclose(f);
-+    }
++  if (!g_blk[0].p) {
++    g_blk[0] = make_buf(BLK_PACK);
++    g_blk[1] = make_buf(BLK_PACK);
++    if (!g_blk[0].p || !g_blk[1].p) { fprintf(stderr, "rpcmem alloc blk buffers failed\n"); return false; }
++    g_packdir = packdir;
 +  }
 +  Buf blob = make_buf(L.total, true); memset(blob.p, 0, L.total);
 +
