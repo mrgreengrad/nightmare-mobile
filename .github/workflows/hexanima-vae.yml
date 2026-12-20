@@ -39,8 +39,11 @@ on:
         description: "VTCM MB for the Anima decoder context (8 = SM8450/8475; 4 = SM7475 / 7+ Gen 2)"
         default: "8"
       anima_fp16:
-        description: "Build fp16 Anima context (1 = default; 0 = plain fp32, no fp16_relaxed_precision, for SoCs without fp16)"
+        description: "Build fp16 Anima context (1 = default; 0 = no fp16_relaxed_precision)"
         default: "1"
+      anima_quant:
+        description: "Quantise the Anima decoder DLC (blank = none; w8a16 = int8 weights/int16 acts for fp16-less SoCs; w8a8)"
+        default: ""
   push:
     branches: [hexanima-v69]
     paths:
@@ -65,6 +68,7 @@ env:
   ANIMA_ARCHES: ${{ inputs.anima_arches || 'v69:36 v79:69' }}
   ANIMA_VTCM: ${{ inputs.anima_vtcm_mb || '8' }}
   ANIMA_FP16: ${{ inputs.anima_fp16 || '1' }}
+  ANIMA_QUANT: ${{ inputs.anima_quant || '' }}
   # Anima's decoder weights: TAEHV taew2_1 (madebyollin/taehv, MIT) at the commit the app downloads (HexAnima.TAEW21).
   TAEW_URL: https://raw.githubusercontent.com/madebyollin/taehv/fa579a9a726b0a55951998d73e309bfdf0abd342/safetensors/taew2_1.safetensors
   TAEW_BYTES: "22642902"
@@ -327,7 +331,7 @@ jobs:
         run: |
           set -euo pipefail
           . ~/venv/bin/activate
-          bash engines/hexanima/build_anima_vae.sh "$QAIRT_ROOT" "$RUNNER_TEMP/hx" "$RUNNER_TEMP/taew" "$RUNNER_TEMP/actx" "$ANIMA_ARCHES" "$ANIMA_VTCM" "$ANIMA_FP16"
+          bash engines/hexanima/build_anima_vae.sh "$QAIRT_ROOT" "$RUNNER_TEMP/hx" "$RUNNER_TEMP/taew" "$RUNNER_TEMP/actx" "$ANIMA_ARCHES" "$ANIMA_VTCM" "$ANIMA_FP16" "$ANIMA_QUANT"
 
       # The same graph as an fp32 DLC on the SDK's x86 CPU backend against the torch output of the same z.
       - name: Check the converted graph against torch on the CPU backend
@@ -352,7 +356,7 @@ jobs:
           cp "$RUNNER_TEMP"/actx/anima_vae_v*.bin "$RUNNER_TEMP"/actx/anima_vae_v*.info.json "$RUNNER_TEMP/apkg/"
           cd "$RUNNER_TEMP/apkg"
           sha256sum anima_vae_v*.bin | tee SHA256SUMS
-          { echo "qairt $QV"; echo "arches $ANIMA_ARCHES"; echo "vtcm_mb $ANIMA_VTCM"; echo "fp16 $ANIMA_FP16"; echo "weights $TAEW_URL"; echo "hexanima $HX_REF"; } > BUILD_INFO.txt
+          { echo "qairt $QV"; echo "arches $ANIMA_ARCHES"; echo "vtcm_mb $ANIMA_VTCM"; echo "fp16 $ANIMA_FP16"; echo "quant $ANIMA_QUANT"; echo "weights $TAEW_URL"; echo "hexanima $HX_REF"; } > BUILD_INFO.txt
           for b in anima_vae_v*.bin; do echo "- \`$b\` $(stat -c %s "$b") B, sha256 \`$(sha256sum "$b" | cut -d' ' -f1)\`" >> "$GITHUB_STEP_SUMMARY"; done
 
       - uses: actions/upload-artifact@v4
