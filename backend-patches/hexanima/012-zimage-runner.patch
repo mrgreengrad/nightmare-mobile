@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,481 @@
+@@ -0,0 +1,485 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -125,7 +125,11 @@ new file mode 100644
 +    }
 +    return true;
 +  }
-+  const std::vector<f32> &get(const std::string &k) const { return t.at(k); }
++  const std::vector<f32> &get(const std::string &k) const {
++    auto it = t.find(k);
++    if (it == t.end()) { fprintf(stderr, "GLUE MISSING KEY: %s (have %zu)\n", k.c_str(), t.size()); fflush(stderr); }
++    return it->second;  // will still throw on missing, but stderr names the key first
++  }
 +};
 +
 +// ------------------------------------------------------------------ activation blob layout
