@@ -197,3 +197,26 @@ diff --git a/src/model/diffusion/z_image.hpp b/src/model/diffusion/z_image.hpp
 +            }
              static const std::vector<sd::Tensor<float>> empty_ref_latents;
              return compute(n_threads,
+
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -25,5 +25,6 @@
+ #include "core/util.h"
+ #include "model_builders.h"
+ #include "model_loader.h"
++#include "model/diffusion/zimage_extern.hpp"  // Nightmare dit/117: NM_ZIMAGE_EXTERN route
+ #include "model_manager.h"
+ #include "stable-diffusion.h"
+@@ -1114,5 +1115,11 @@
+     for (auto& extension : generation_extensions) {
+         extension->add_ignore_tensors(ignore_tensors);
+     }
++    if (ZImageExtern::enabled()) {
++        // Z-Image's DiT runs in zimagerun (blkNN.bin), not in these ggml tensors. On the
++        // NPU route the DiT weights are absent/zero placeholders, so skip their metadata
++        // validation; the extern hook supplies every velocity from the HMX kernels.
++        ignore_tensors.insert("model.diffusion_model.");
++    }
+     ignore_tensors.insert("model.diffusion_model.__x0__");
+     ignore_tensors.insert("model.diffusion_model.__32x32__");
