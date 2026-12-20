@@ -1,13 +1,14 @@
 #!/bin/bash
 # MOSS-Image's FLUX.2 small decoder as an fp16 QNN context binary for Hexagon v69 (Snapdragon 8 Gen 1, SM8450, soc_model 36).
-#   build_vae_context.sh QAIRT_ROOT VAE_DIR WORKDIR [T]
+#   build_vae_context.sh QAIRT_ROOT VAE_DIR WORKDIR [T] [VTCM_MB] [SOC_MODEL] [QUANT]
 # QAIRT_ROOT = an unpacked SDK (bin/x86_64-linux-clang, lib/x86_64-linux-clang, lib/python); VAE_DIR = config.json +
 # diffusion_pytorch_model.safetensors; T = latent tile height (64 = a 512x512 px tile, the default).
+# Defaults are HexAnima's: fp16 DLC, vtcm_mb 8, soc_model 36, O 3, fp16_relaxed_precision, burst.
+# For fp16-less SoCs (SM7475 / 7+ Gen 2) the Anima decoder recipe works here too: VTCM_MB=4, SOC_MODEL=0,
+# QUANT=w8a16 (int8 weights / int16 acts + preserve_io_datatype so vaetile's fp32 I/O memcpy still works).
 # Output: WORKDIR/vae_<8T>x<8T>.bin (+ .dlc, the ONNX, the reference tensors, info).
-# The converter and generator settings are HexAnima's (github.com/ayanoby/hexanima, MIT, export/build_vae.sh): fp16 DLC,
-# htp config vtcm_mb 8, O 3, fp16_relaxed_precision, dsp_arch v69, soc_model 36, burst.
 set -euo pipefail
-Q=$1; V=$2; W=$3; T=${4:-64}
+Q=$1; V=$2; W=$3; T=${4:-64}; VTCM=${5:-8}; SOC=${6:-36}; QUANT=${7:-}
 HERE=$(cd "$(dirname "$0")" && pwd)
 PX=$((T * 8)); N=vae_${PX}x${PX}
 mkdir -p "$W"; cd "$W"
@@ -20,16 +21,43 @@ python -I "$HERE/export_vae_moss.py" "$V" "$N.onnx" "$T"
 ls -l "$N.onnx"
 echo "::endgroup::"
 
-echo "::group::qairt-converter"
-qairt-converter --help 2>&1 | grep -E -- "--(onnx_no_simplification|float_bitwidth|input_network|output_path|preserve_io)" || true
-qairt-converter --onnx_no_simplification --input_network "$N.onnx" --output_path "$N.dlc" --float_bitwidth 16
+echo "::group::qairt-converter (SOC=$SOC QUANT=$QUANT)"
+if [ -z "$QUANT" ]; then
+  qairt-converter --onnx_no_simplification --input_network "$N.onnx" --output_path "$N.dlc" --float_bitwidth 16
+else
+  # W8A16: fp32 DLC with fp32 I/O preserved, then quantise internal layers only.
+  qairt-converter --onnx_no_simplification --input_network "$N.onnx" --output_path "$N.dlc" --preserve_io_datatype z img
+fi
 ls -l "$N.dlc"
 echo "::endgroup::"
 
+if [ -n "$QUANT" ]; then
+  echo "::group::qairt-quantizer ($QUANT)"
+  echo "$PWD/$N.onnx.z.bin" > calib.txt
+  if [ "$QUANT" = "w8a16" ]; then
+    qairt-quantizer --input_dlc "$N.dlc" --output_dlc "${N}_int.dlc" --input_list calib.txt \
+      --act_bitwidth 16 --weights_bitwidth 8 --bias_bitwidth 32 --preserve_io_datatype
+  elif [ "$QUANT" = "w8a8" ]; then
+    qairt-quantizer --input_dlc "$N.dlc" --output_dlc "${N}_int.dlc" --input_list calib.txt \
+      --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 32 --preserve_io_datatype
+  else
+    echo "unknown QUANT=$QUANT" >&2; exit 1
+  fi
+  ls -l "${N}_int.dlc"
+  cp "${N}_int.dlc" "$N.dlc"
+  echo "::endgroup::"
+fi
+
 echo "::group::htp config + qnn-context-binary-generator"
-cat > "htp_config_$N.json" <<EOF
-{"graphs":[{"vtcm_mb":8,"graph_names":["$N"],"O":3.0,"fp16_relaxed_precision":1}],"devices":[{"dsp_arch":"v69","soc_model":36,"cores":[{"perf_profile":"burst","rpc_control_latency":100}]}]}
+if [ -z "$QUANT" ]; then
+  cat > "htp_config_$N.json" <<EOF
+{"graphs":[{"vtcm_mb":$VTCM,"graph_names":["$N"],"O":3.0,"fp16_relaxed_precision":1}],"devices":[{"dsp_arch":"v69","soc_model":$SOC,"cores":[{"perf_profile":"burst","rpc_control_latency":100}]}]}
 EOF
+else
+  cat > "htp_config_$N.json" <<EOF
+{"graphs":[{"vtcm_mb":$VTCM,"graph_names":["$N"],"O":3.0}],"devices":[{"dsp_arch":"v69","soc_model":$SOC,"cores":[{"perf_profile":"burst","rpc_control_latency":100}]}]}
+EOF
+fi
 cat > "htp_backend_$N.json" <<EOF
 {"backend_extensions":{"shared_library_path":"libQnnHtpNetRunExtensions.so","config_file_path":"$PWD/htp_config_$N.json"}}
 EOF
