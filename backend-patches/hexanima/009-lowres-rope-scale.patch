@@ -1,0 +1,72 @@
+diff --git a/hexagon/mega/megarun.cpp b/hexagon/mega/megarun.cpp
+index 09653f5..62825ab 100644
+--- a/hexagon/mega/megarun.cpp
++++ b/hexagon/mega/megarun.cpp
+@@ -120,7 +120,7 @@ static void to_ctx16(const f32* ct, __fp16* dst) {
+   for (int c = 0; c < 1024; c++) for (int i = 0; i < NCTX; i++)
+     dst[(((size_t)(i >> 5) * 32 + (c >> 5)) * 1024) + ((i & 31) >> 1) * 64 + (c & 31) * 2 + (i & 1)] = (__fp16)ct[(size_t)c * NCTX + i];
+ }
+-static void make_rope(int gh, int gw, f32* cs, f32* sn) {   // tiles [slab][j][32 rows][32 cols] (angle index d = 32 j + col)
++static void make_rope(int gh, int gw, f32* cs, f32* sn, double scale = 1.0) {   // tiles [slab][j][32 rows][32 cols] (angle index d = 32 j + col)
+   const int dim_h = 128 / 6 * 2, dim_t = 128 - 2 * dim_h, nt = dim_t / 2, nh = dim_h / 2;
+   std::vector<double> fh(nh);
+   for (int i = 0; i < nh; i++) fh[i] = 1.0 / pow(10000.0, (2.0 * i) / dim_h);
+@@ -128,7 +128,7 @@ static void make_rope(int gh, int gw, f32* cs, f32* sn) {   // tiles [slab][j][3
+   for (int tk = 0; tk < T; tk++) {
+     int hh = tk / gw, ww = tk % gw;
+     for (int d = 0; d < 64; d++) {
+-      double ang = d < nt ? 0.0 : d < nt + nh ? hh * fh[d - nt] : ww * fh[d - nt - nh];
++      double ang = d < nt ? 0.0 : d < nt + nh ? hh * scale * fh[d - nt] : ww * scale * fh[d - nt - nh];   // Nightmare: scale compensates the ANIMAD_LOWRES half-size grid so rope angles match full-res positions
+       size_t idx = (((size_t)(tk / 32) * 2 + (d / 32)) * 1024) + (tk % 32) * 32 + (d % 32);
+       cs[idx] = (f32)cos(ang); sn[idx] = (f32)sin(ang);
+     }
+@@ -313,14 +313,14 @@ int main(int argc, char** argv) {
+     }).detach();
+   }
+   printf("ready\n"); fflush(stdout);
+-  int cur_gh = -1, cur_gw = -1;
++  int cur_gh = -1, cur_gw = -1; double cur_rscale = 1.0;
+   std::vector<f32> xin, emb(D), lora(6144), ctxf((size_t)1024 * NCTX), mod((size_t)count * 9 * D);
+   std::string line;
+   while (std::getline(std::cin, line)) {
+     std::istringstream ss(line); std::string cmd; ss >> cmd;
+     if (cmd == "quit") break;
+     if (cmd != "run") continue;
+-    std::string xi, em, lo, cx, xo, cx2; int gh = 48, gw = 32; unsigned skipmask = 0; float nags = 5, nagt = 2.5f, naga = 0.25f; ss >> xi >> em >> lo >> cx >> xo >> gh >> gw >> skipmask >> cx2 >> nags >> nagt >> naga;   // optional: negative context file + NAG scale, tau, alpha
++    std::string xi, em, lo, cx, xo, cx2; int gh = 48, gw = 32; unsigned skipmask = 0; float nags = 5, nagt = 2.5f, naga = 0.25f; double rscale = 1.0; ss >> xi >> em >> lo >> cx >> xo >> gh >> gw >> skipmask >> rscale >> cx2 >> nags >> nagt >> naga;   // optional: rope scale (ANIMAD_LOWRES), negative context file + NAG scale, tau, alpha
+     int T = gh * gw;
+     auto skipped = [&](int k) { return first + k < 32 && ((skipmask >> (first + k)) & 1); };   // the mask has 32 bits: blocks 32+ (2.9B models) are never skipped
+     auto xb = readfile(xi), eb = readfile(em), lb = readfile(lo), cb = readfile(cx);
+@@ -332,11 +332,11 @@ int main(int argc, char** argv) {
+       Layout Lb = layout(T, WN); blobCap = Lb.total;
+       blob = (uint8_t*)rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, Lb.total);
+       if (!blob) { fprintf(stderr, "blob alloc failed\n"); printf("error\n"); fflush(stdout); continue; }
+-      blobfd = rpcmem_to_fd(blob); memset(blob, 0, Lb.total); cur_gh = -1;
++      blobfd = rpcmem_to_fd(blob); memset(blob, 0, Lb.total); cur_gh = -1; cur_rscale = 1.0;
+       if (fastrpc_mmap(CDSP_DOMAIN_ID, blobfd, blob, 0, Lb.total, FASTRPC_MAP_FD)) { fprintf(stderr, "blob mmap failed\n"); printf("error\n"); fflush(stdout); continue; }
+     }
+     Layout L = layout(T, WN);
+-    if (gh != cur_gh || gw != cur_gw) { make_rope(gh, gw, (f32*)(blob + L.meta[M_COS]), (f32*)(blob + L.meta[M_SIN])); cur_gh = gh; cur_gw = gw; }
++    if (gh != cur_gh || gw != cur_gw || rscale != cur_rscale) { make_rope(gh, gw, (f32*)(blob + L.meta[M_COS]), (f32*)(blob + L.meta[M_SIN]), rscale); cur_gh = gh; cur_gw = gw; cur_rscale = rscale; }
+     to_ctx16((const f32*)cb.data(), (__fp16*)(blob + L.meta[M_CTX]));
+     L.meta[M_NAG] = 0;
+     if (!cx2.empty()) { auto c2 = readfile(cx2); if (c2.size() == (size_t)1024 * NCTX * 4) { to_ctx16((const f32*)c2.data(), (__fp16*)(blob + L.meta[M_CTX2])); L.meta[M_NAG] = getenv("MEGA_NAG_REF") ? 2 : 1; memcpy(&L.meta[M_NAGS], &nags, 4); memcpy(&L.meta[M_NAGT], &nagt, 4); memcpy(&L.meta[M_NAGA], &naga, 4); } }
+diff --git a/phone/animad.cpp b/phone/animad.cpp
+index e258252..f31b001 100644
+--- a/phone/animad.cpp
++++ b/phone/animad.cpp
+@@ -481,8 +489,12 @@ int main(int argc, char** argv) {
+         std::string src = "in_x.raw";
+         for (size_t k = 0; k < ch.size(); k++) {
+             std::string dst = "chain_x" + std::to_string(k) + (hmx && k + 1 < ch.size() ? ".x32" : ".raw");   // HMX stages pass tiles directly
+-            if (nag) fprintf(ch[k].in, "run %s st_emb.raw st_lora.raw st_ctx.raw %s %d %d %u st_ctx2.raw %s\n", src.c_str(), dst.c_str(), gh, gw, skipmask, [&] { std::string a = nagenv; for (auto& c : a) if (c == ',') c = ' '; return a; }().c_str());
+-            else fprintf(ch[k].in, "run %s st_emb.raw st_lora.raw st_ctx.raw %s %d %d %u\n", src.c_str(), dst.c_str(), gh, gw, skipmask);
++            // Nightmare: low-res steps run on a half-size grid; pass rope scale 2.0 so megarun's rope angles
++            // match full-res positions (mossrun does the same via MOSS_LOWSCALE). Without this the picture
++            // collapses into a close-up with purple streaks.
++            const double rsc = lr ? 2.0 : 1.0;
++            if (nag) fprintf(ch[k].in, "run %s st_emb.raw st_lora.raw st_ctx.raw %s %d %d %u %.1f st_ctx2.raw %s\n", src.c_str(), dst.c_str(), gh, gw, skipmask, rsc, [&] { std::string a = nagenv; for (auto& c : a) if (c == ',') c = ' '; return a; }().c_str());
++            else fprintf(ch[k].in, "run %s st_emb.raw st_lora.raw st_ctx.raw %s %d %d %u %.1f\n", src.c_str(), dst.c_str(), gh, gw, skipmask, rsc);
+             fflush(ch[k].in);
+             std::string r = waitline(ch[k], "done", "error");
+             if (r[0] != 'd') die("chainrun error", r);
