@@ -1,0 +1,12 @@
+diff --git a/hexagon/mega/gemm2.c b/hexagon/mega/gemm2.c
+--- a/hexagon/mega/gemm2.c
++++ b/hexagon/mega/gemm2.c
+@@ -105,7 +105,7 @@
+   const size_t slabB = (size_t)kb * 2048, panelB = (size_t)kb * 4096;
+   /* row group = as many slabs as VTCM allows (weights are re-read once per group): budget (VTCM - 1 MB for
+      tables/attention) minus 2 weight panels and the out buffers, equalised over the groups */
+-  int budget = (int)(g_vtcm_bytes - (1u << 20)) - 2 * (int)panelB - 65536; int RGmax = budget / (int)(slabB + 8192); if (RGmax < 1) RGmax = 1;
++  int budget = (int)(g_vtcm_bytes - (640u << 10)) - 2 * (int)panelB - 65536; int RGmax = budget / (int)(slabB + 8192); if (RGmax < 1) RGmax = 1;
+   int ngr = (rs + RGmax - 1) / RGmax; int RG = (rs + ngr - 1) / ngr;
+   uint8_t *act = vtcm, *wb[2] = {vtcm + (size_t)RG * slabB, vtcm + (size_t)RG * slabB + panelB};
+   uint8_t *ob[2] = {wb[1] + panelB, wb[1] + panelB + (size_t)RG * 4096};
