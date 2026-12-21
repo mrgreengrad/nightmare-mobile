@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,609 @@
+@@ -0,0 +1,610 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -546,6 +546,7 @@ new file mode 100644
 +  std::vector<f32> v((size_t)C * H * W, 0);
 +  {
 +    const f32 *imgseq = seq.data() + (size_t)(nTxt + nTxtPad) * DIM;
++    dump_file("final_input.bin", imgseq, (size_t)nImg * DIM * 4);   // after all 30 main blocks
 +    const auto &nfin = g_glue.get("final_layer.adaLN_modulation.1.weight");
 +    const auto &nfb = g_glue.get("final_layer.adaLN_modulation.1.bias");
 +    const auto &lin_w = g_glue.get("final_layer.linear.weight"), &lin_b = g_glue.get("final_layer.linear.bias");
