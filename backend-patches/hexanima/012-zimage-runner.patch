@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,626 @@
+@@ -0,0 +1,627 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -415,6 +415,7 @@ new file mode 100644
 +      fprintf(stderr, "ZBLK pk=%d ntok=%d x_rms=%.4f ok=%d\n", pk, ntok, sqrt(xr / ((size_t)ntok * DIM)), ok ? 1 : 0); fflush(stderr);
 +    }
 +    if (!ok) return false;
++    return true;   // CRITICAL: lambda must return true on success, else stream_files stops after block 0
 +  });
 +  sync_inval(blob);
 +  x32_to_rows((const f32 *)(blob.p + L.meta[M_X]), ntok, DIM, rows, ns);
