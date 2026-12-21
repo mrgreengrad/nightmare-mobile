@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,633 @@
+@@ -0,0 +1,634 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -598,6 +598,7 @@ new file mode 100644
 +  { double vr = 0; for (size_t i = 0; i < v.size(); i++) vr += (double)v[i] * v[i];
 +    fprintf(stderr, "ZSTEP sigma=%.4f ntok=%d v_rms=%.4f\n", sigma, ntok, sqrt(vr / v.size())); fflush(stderr); }
 +  writefile(root + "/v.bin", v.data(), v.size() * 4);
++  dump_file("v_calc.bin", v.data(), v.size() * 4);   // same-step velocity for CPU golden cross-check
 +  FILE *d = fopen((root + "/done").c_str(), "w"); if (d) fclose(d);
 +  return true;
 +}
