@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,594 @@
+@@ -0,0 +1,598 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -555,7 +555,11 @@ new file mode 100644
 +      int iy = t / Wl, ix = t % Wl, k = 0;
 +      for (int py = 0; py < 2; py++) for (int px = 0; px < 2; px++) for (int ch = 0; ch < C; ch++) {
 +        int y = iy * 2 + py, x = ix * 2 + px;
-+        v[(size_t)ch * H * W + (size_t)y * W + x] = out64[k++] * -1.0f;   // z_image.forward scales output by -1
++        // NOTE: z_image.hpp forward_core applies `out = -out`, but that is
++        // INSIDE the model before the sampler's c_out=-sigma. Experiment: the
++        // sd.cpp flow sampler already encodes the sign in c_out, so do NOT
++        // negate here. (Flip test 2026-12-21; revert if images get worse.)
++        v[(size_t)ch * H * W + (size_t)y * W + x] = out64[k++];
 +      }
 +    });
 +  }
