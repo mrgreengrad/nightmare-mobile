@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,582 @@
+@@ -0,0 +1,591 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -177,22 +177,30 @@ new file mode 100644
 +// ------------------------------------------------------------------ 3D RoPE tables
 +// Token layout matches seq: first nTxt text tokens (0,0,t), then nImg image tokens (y,x,0).
 +// axes_dim {32,48,48}, theta 256. H,W = image latent grid; W>=1.
-+static void make_rope(int H, int W, int nTxt, int nImg, int ntok, f32 *cosT, f32 *sinT) {
++// ⚠⚠ Coordinate convention MUST match Rope::gen_z_image_ids in sd.cpp:
++//   txt_ids[i] = {i + 1, 0, 0}                       (axis 0, 1-based)
++//   img_ids[i] = {padded_txt_len + 1, y + 1, x + 1}  (axes 0/1/2, 1-based)
++//   img PAD tokens = {0, 0, 0}
++// The previous version used {0,0,t} / {y,x,0} (axes shifted, 0-based), which
++// rotates q/k with completely wrong angles and makes the DiT output pure noise.
++static void make_rope(int H, int W, int nTxt, int nImg, int ntok, int txtPad, f32 *cosT, f32 *sinT) {
 +  const int axes[3] = {32, 48, 48}; const f32 theta = 256.0f;
 +  f32 freq[3][24]; int half[3] = {16, 24, 24};
 +  for (int a = 0; a < 3; a++) for (int j = 0; j < half[a]; j++)
 +    freq[a][j] = powf(theta, -2.0f * j / axes[a]);
 +  std::vector<f32> pe((size_t)ntok * 64, 0);
-+  auto fill = [&](int tk, int iy, int ix, int it) {
++  auto fill = [&](int tk, f32 a0, f32 a1, f32 a2) {
++    const f32 pos[3] = {a0, a1, a2};
 +    int off = 0;
 +    for (int a = 0; a < 3; a++) {
-+      f32 pos = a == 0 ? iy : a == 1 ? ix : it;
-+      for (int j = 0; j < half[a]; j++) pe[(size_t)tk * 64 + off + j] = pos * freq[a][j];
++      for (int j = 0; j < half[a]; j++) pe[(size_t)tk * 64 + off + j] = pos[a] * freq[a][j];
 +      off += half[a];
 +    }
 +  };
-+  for (int t = 0; t < nTxt; t++) fill(t, 0, 0, t);
-+  for (int i = 0; i < nImg; i++) fill(nTxt + i, i / W, i % W, 0);
++  for (int t = 0; t < nTxt; t++) fill(t, (f32)(t + 1), 0, 0);
++  const f32 imgAxis0 = (f32)(nTxt + txtPad + 1);
++  // y/x are 0-based (gen_flux_img_ids h_start/w_start default to 0)
++  for (int i = 0; i < nImg; i++) fill(nTxt + i, imgAxis0, (f32)(i / W), (f32)(i % W));
 +  // cos/sin per slab tile [slab][2 cb][32 rows][32 cols] fp32 — 2 tiles per 64-dim half
 +  // One slab of cos/sin is 2*1024 floats = 8192 BYTES. The old *8192*4 memset
 +  // smeared 4 slabs worth over M_SIN/M_H (harmless here only because the blocks
@@ -490,14 +498,15 @@ new file mode 100644
 +  // context refiner x2 on txt (no adaLN), token count = nTxt+nTxtPad
 +  {
 +    int nctx = nTxt + nTxtPad;
-+    make_rope(1, 1, nctx, 0, nctx, cosT, sinT);   // text-only: (0,0,t)
++    make_rope(1, 1, nctx, 0, nctx, 0, cosT, sinT);   // text-only: (t+1,0,0), nctx includes pad
 +    sync_clean(blob);
 +    std::vector<int> bl = {30, 31}; std::vector<bool> ad = {false, false};
 +    run_blocks(bl, ad, txt.data(), nctx, t_emb, L, blob);
 +  }
 +  // noise refiner x2 on img (with adaLN), token count = nImgPadded
 +  {
-+    make_rope(Hl, Wl, 0, nImg, nImgPadded, cosT, sinT);   // image-only: (y,x,0)
++    // image-only refiner still uses the FULL sequence's axis-0 index (= padded txt len + 1)
++    make_rope(Hl, Wl, 0, nImg, nImgPadded, nTxt + nTxtPad, cosT, sinT);
 +    sync_clean(blob);
 +    std::vector<int> bl = {32, 33}; std::vector<bool> ad = {true, true};
 +    run_blocks(bl, ad, img.data(), nImgPadded, t_emb, L, blob);
@@ -506,7 +515,7 @@ new file mode 100644
 +  std::vector<f32> seq((size_t)ntok * DIM, 0);
 +  memcpy(seq.data(), txt.data(), (size_t)(nTxt + nTxtPad) * DIM * 4);
 +  memcpy(seq.data() + (size_t)(nTxt + nTxtPad) * DIM, img.data(), (size_t)nImgPadded * DIM * 4);
-+  make_rope(Hl, Wl, nTxt, nImg, ntok, cosT, sinT);   // full sequence: txt (0,0,t) + img (y,x,0)
++  make_rope(Hl, Wl, nTxt, nImg, ntok, nTxtPad, cosT, sinT);   // full: txt (t+1,0,0) + img (ptxt+1,y+1,x+1)
 +  dump_file("seq_in.bin", seq.data(), (size_t)ntok * DIM * 4);
 +  dump_file("t_emb.bin", t_emb, sizeof t_emb);
 +  dump_file("cos.bin", cosT, (size_t)(ntok / 32) * 2048 * 4);
