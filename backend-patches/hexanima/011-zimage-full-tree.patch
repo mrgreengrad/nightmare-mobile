@@ -771,7 +771,7 @@ diff --git a/zimage/hexagon/mega/gemm2.c b/zimage/hexagon/mega/gemm2.c
 new file mode 100644
 --- /dev/null
 +++ b/zimage/hexagon/mega/gemm2.c
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,210 @@
 +#include <string.h>
 +#include <hexagon_types.h>
 +#include <hexagon_protos.h>
@@ -860,6 +860,7 @@ new file mode 100644
 +  size_t dst_tile0; int rg;
 +  const gemm_epi_t *epi; int flush_cb0; size_t flush_slab0;   /* epilogue: first tile column (2p) and first slab of the flushed panel */
 +} job_t;
++static inline void k_scale_tile_hf(uint16_t *tile, uint16_t scale_bits);   /* forward decl: defined below */
 +static void job_fn(void *a, int idx, int n) {
 +  job_t *j = (job_t *)a;
 +  if (j->in.bytes) split_copy(&j->in, idx, n);
@@ -883,6 +884,7 @@ new file mode 100644
 +    }
 +    if (e && e->mode == 6) {
 +      k_swiglu_tile((const uint16_t *)tiles, (const uint16_t *)(tiles + 2048), (uint16_t *)tiles, e->tabs, e->scr + 8 * idx);
++      k_scale_tile_hf((uint16_t *)tiles, 0x2000);   /* Z-Image: mid *= 1/128 to avoid fp16 overflow; ffn_norm2 RMSNorm compensates */
 +      vcopy_range(j->flush_dst_base + (j->dst_tile0 + (size_t)r * j->dst_stride_tiles) * 2048, tiles, 2048);
 +      continue;
 +    }
@@ -1324,7 +1326,7 @@ diff --git a/zimage/hexagon/mega/kern.c b/zimage/hexagon/mega/kern.c
 new file mode 100644
 --- /dev/null
 +++ b/zimage/hexagon/mega/kern.c
-@@ -0,0 +1,655 @@
+@@ -0,0 +1,667 @@
 +#include <hexagon_types.h>
 +#include <hexagon_protos.h>
 +#include <string.h>
@@ -1792,6 +1794,18 @@ new file mode 100644
 +      ov[p + u] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(sl, uv[p + u]));
 +    }
 +  }
++}
++
++/* Z-Image FFN overflow fix: scale a 1024-u16 crouton tile in place by a fp16
++   constant. K_swiglu_tile output (mid) can reach fp16 max (~65504) and produce
++   NaN/inf that propagate through W_DN -> output norm -> residual -> whole net
++   (the "colourful noise" symptom). Scaling mid by 1/128 here keeps it in range;
++   ffn_norm2's RMSNorm is scale-invariant so the final residual is unchanged.
++   scale_bits: fp16(1/128)=0x2000, fp16(128)=0x5800. */
++static inline void k_scale_tile_hf(uint16_t *tile, uint16_t scale_bits) {
++  const HVX_Vector sv = Q6_Vh_vsplat_R((uint32_t)scale_bits * 0x00010001u);
++  HVX_Vector *v = (HVX_Vector *)tile;
++  for (int q = 0; q < 32; q++) v[q] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v[q], sv));
 +}
 +
 +/* ===================== Qwen3.5 text-encoder helpers (row-major fp32 domain) ===================== */
