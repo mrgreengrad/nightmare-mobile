@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,615 @@
+@@ -0,0 +1,623 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -136,6 +136,7 @@ new file mode 100644
 +// ------------------------------------------------------------------ numeric debug dump
 +static std::string g_dump;      // ZIMAGE_DUMP dir; dump step 0 only
 +static bool g_dump_step = false;
++static bool g_log_steps = false;  // ZIMAGE_LOG_BLOCKS: per-block x_rms
 +static void dump_file(const char *name, const void *p, size_t n) {
 +  if (!g_dump_step) return;
 +  FILE *f = fopen((g_dump + "/" + name).c_str(), "wb");
@@ -405,6 +406,11 @@ new file mode 100644
 +        dump_file(nm, blob.p + meta[M_O], (size_t)ntok * DIM * 2);
 +      }
 +    }
++    if (g_log_steps) {
++      const f32 *xp = (const f32 *)(blob.p + meta[M_X]); double xr = 0;
++      for (size_t i = 0; i < (size_t)ntok * DIM; i++) xr += (double)xp[i] * xp[i];
++      fprintf(stderr, "ZBLK pk=%d ntok=%d x_rms=%.4f ok=%d\n", pk, ntok, sqrt(xr / ((size_t)ntok * DIM)), ok ? 1 : 0); fflush(stderr);
++    }
 +    if (!ok) return false;
 +  });
 +  sync_inval(blob);
@@ -574,7 +580,8 @@ new file mode 100644
 +        // z_image.hpp forward_core applies `out = -out`; keep that here.
 +        // Sign-flip experiment (commit 3f2eb19) still gave pure noise, so the
 +        // -1 is NOT the cause -- restored.
-+        v[(size_t)ch * H * W + (size_t)y * W + x] = out64[k++];  // SIGN TEST: no -1 (flow trace showed x exploding)
++        // Sign flip test proved x still explodes -> -1 is correct (matches z_image.hpp forward).
++        v[(size_t)ch * H * W + (size_t)y * W + x] = out64[k++] * -1.0f;
 +      }
 +    });
 +  }
@@ -591,6 +598,7 @@ new file mode 100644
 +  // Diagnostics: tee stderr to a file the harness can read (pipe stderr is swallowed by the engine hook).
 +  { const char *lg = getenv("ZIMAGE_RUNNER_LOG"); if (lg) { FILE *lf = fopen(lg, "w"); if (lf) { dup2(fileno(lf), STDERR_FILENO); fclose(lf); } } }
 +  { const char *dd = getenv("ZIMAGE_DUMP"); if (dd) { g_dump = dd; mkdir(g_dump.c_str(), 0777); } }
++  { const char *lb = getenv("ZIMAGE_LOG_BLOCKS"); g_log_steps = lb && atoi(lb) > 0; }
 +  rpcmem_init();
 +  struct remote_rpc_control_unsigned_module ud = {CDSP_DOMAIN_ID, 1};
 +  remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &ud, sizeof ud);
