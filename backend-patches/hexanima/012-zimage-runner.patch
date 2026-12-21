@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,610 @@
+@@ -0,0 +1,615 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -423,6 +423,9 @@ new file mode 100644
 +  std::vector<int> cs; read_shape(root + "/ctx.shape", cs);
 +  if (xb.empty() || tb.empty() || cb.empty()) return false;
 +  const f32 sigma = ((const f32 *)tb.data())[0];
++  { double xr = 0; const f32 *xp = (const f32 *)xb.data();
++    for (size_t i = 0; i < xb.size() / 4; i++) xr += (double)xp[i] * xp[i];
++    fprintf(stderr, "ZIN sigma=%.4f x_rms=%.4f\n", sigma, sqrt(xr / (xb.size() / 4))); fflush(stderr); }
 +  int nTxt = cs.size() >= 2 ? cs[0] : (int)(cb.size() / (CAP_DIM * 4));
 +  int Hl = H / PATCH, Wl = W / PATCH, nImg = Hl * Wl;
 +  int N = nImg + nTxt, ntok = (N + SEQ_MULTI - 1) / SEQ_MULTI * SEQ_MULTI;
@@ -576,6 +579,8 @@ new file mode 100644
 +    });
 +  }
 +
++  { double vr = 0; for (size_t i = 0; i < v.size(); i++) vr += (double)v[i] * v[i];
++    fprintf(stderr, "ZSTEP sigma=%.4f ntok=%d v_rms=%.4f\n", sigma, ntok, sqrt(vr / v.size())); fflush(stderr); }
 +  writefile(root + "/v.bin", v.data(), v.size() * 4);
 +  FILE *d = fopen((root + "/done").c_str(), "w"); if (d) fclose(d);
 +  return true;
