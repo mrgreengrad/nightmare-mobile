@@ -183,15 +183,18 @@ new file mode 100644
 diff --git a/src/model/diffusion/z_image.hpp b/src/model/diffusion/z_image.hpp
 --- a/src/model/diffusion/z_image.hpp
 +++ b/src/model/diffusion/z_image.hpp
-@@ -12,6 +12,7 @@
+@@ -12,6 +12,10 @@
  #include "model/common/ggml_block.hpp"
  #include "model/diffusion/flux.hpp"
  #include "model/diffusion/mmdit.hpp"
 +#include "model/diffusion/zimage_extern.hpp"
++#include <cstdio>
++#include <cstdlib>
++#include <string>
  #include "model/diffusion/model.hpp"
  #include "model_loader.h"
  
-@@ -675,4 +676,8 @@ namespace ZImage {
+@@ -675,9 +676,22 @@ namespace ZImage {
              GGML_ASSERT(diffusion_params.x != nullptr);
              GGML_ASSERT(diffusion_params.timesteps != nullptr);
 +            if (ZImageExtern::enabled()) {  // Nightmare dit/117: DiT on HexAnima v69 HMX kernels
@@ -199,7 +202,27 @@ diff --git a/src/model/diffusion/z_image.hpp b/src/model/diffusion/z_image.hpp
 +                                             tensor_or_empty(diffusion_params.context));
 +            }
              static const std::vector<sd::Tensor<float>> empty_ref_latents;
-             return compute(n_threads,
+-            return compute(n_threads,
+-                           *diffusion_params.x,
+-                           *diffusion_params.timesteps,
+-                           tensor_or_empty(diffusion_params.context),
+-                           diffusion_params.ref_latents && diffusion_params.ref_image_params.pass_to_dit ? *diffusion_params.ref_latents : empty_ref_latents,
+-                           diffusion_params.ref_image_params.ref_index_mode);
++            auto out = compute(n_threads,
++                               *diffusion_params.x,
++                               *diffusion_params.timesteps,
++                               tensor_or_empty(diffusion_params.context),
++                               diffusion_params.ref_latents && diffusion_params.ref_image_params.pass_to_dit ? *diffusion_params.ref_latents : empty_ref_latents,
++                               diffusion_params.ref_image_params.ref_index_mode);
++            if (const char* dir = getenv("ZIMAGE_CPU_DUMP")) {
++                std::string base = std::string(dir);
++                auto dump = [&](const char* n, const sd::Tensor<float>& t) { FILE* f = fopen((base + "/" + n).c_str(), "wb"); if (f) { fwrite(t.data(), 4, t.numel(), f); fclose(f); } };
++                dump("x_cpu.bin", *diffusion_params.x);
++                dump("t_cpu.bin", *diffusion_params.timesteps);
++                dump("ctx_cpu.bin", tensor_or_empty(diffusion_params.context));
++                dump("v_cpu.bin", out);
++            }
++            return out;
 diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
 --- a/src/pipeline/diffusion_engine.cpp
 +++ b/src/pipeline/diffusion_engine.cpp
