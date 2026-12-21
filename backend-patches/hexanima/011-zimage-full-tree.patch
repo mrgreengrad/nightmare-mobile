@@ -865,7 +865,7 @@ new file mode 100644
 +  HVX_Vector *v = (HVX_Vector *)tile;
 +  for (int q = 0; q < 32; q++) v[q] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v[q], sv));
 +}
-++static void job_fn(void *a, int idx, int n) {
++static void job_fn(void *a, int idx, int n) {
 +  job_t *j = (job_t *)a;
 +  if (j->in.bytes) split_copy(&j->in, idx, n);
 +  if (j->in2.bytes) split_copy(&j->in2, idx, n);
