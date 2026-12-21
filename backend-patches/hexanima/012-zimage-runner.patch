@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,623 @@
+@@ -0,0 +1,626 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -378,7 +378,10 @@ new file mode 100644
 +    }
 +    meta[M_FIRST] = bi == 0 ? 1 : 0; meta[M_REL] = bi + 1 == (int)blocks.size() ? 1 : 0;
 +    sync_clean(blob);
-+    bool ok = call_block(meta, w, blob, mod);
++    // CRITICAL: call_block returns 0 on SUCCESS, -1 on failure. Must compare ==0.
++    // (The old `if (!call_block())` dump branch was correct; this refactor broke it,
++    // causing every run_blocks to stop after the first block -> 29 layers skipped.)
++    bool ok = (call_block(meta, w, blob, mod) == 0);
 +    // BUGFIX: dump was only written on failure (!call_block), so every "dump"
 +    // was stale residue from the old 0x27 crash runs. Dump on the FIRST step
 +    // for every block, whether or not the call succeeded.
