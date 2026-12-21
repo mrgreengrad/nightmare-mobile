@@ -136,6 +136,7 @@ new file mode 100644
 +// ------------------------------------------------------------------ numeric debug dump
 +static std::string g_dump;      // ZIMAGE_DUMP dir; dump step 0 only
 +static bool g_dump_step = false;
++static int g_dump_step_n = 0;   // ZIMAGE_DUMP_STEP: which step to dump (default 0)
 +static bool g_log_steps = false;  // ZIMAGE_LOG_BLOCKS: per-block x_rms
 +static void dump_file(const char *name, const void *p, size_t n) {
 +  if (!g_dump_step) return;
@@ -426,7 +427,7 @@ new file mode 100644
 +}
 +
 +static bool render_step(const std::string &root, int n, const std::string &packdir) {
-+  g_dump_step = !g_dump.empty() && n == 0;
++  g_dump_step = !g_dump.empty() && n == g_dump_step_n;
 +  // read inputs
 +  std::vector<int> xs; if (!read_shape(root + "/x.shape", xs)) return false;
 +  // ggml order [W,H,C]; Z-Image latent [C=16][H][W]
@@ -606,6 +607,7 @@ new file mode 100644
 +  // Diagnostics: tee stderr to a file the harness can read (pipe stderr is swallowed by the engine hook).
 +  { const char *lg = getenv("ZIMAGE_RUNNER_LOG"); if (lg) { FILE *lf = fopen(lg, "w"); if (lf) { dup2(fileno(lf), STDERR_FILENO); fclose(lf); } } }
 +  { const char *dd = getenv("ZIMAGE_DUMP"); if (dd) { g_dump = dd; mkdir(g_dump.c_str(), 0777); } }
++  { const char *ds = getenv("ZIMAGE_DUMP_STEP"); if (ds) g_dump_step_n = atoi(ds); }
 +  { const char *lb = getenv("ZIMAGE_LOG_BLOCKS"); g_log_steps = lb && atoi(lb) > 0; }
 +  rpcmem_init();
 +  struct remote_rpc_control_unsigned_module ud = {CDSP_DOMAIN_ID, 1};
