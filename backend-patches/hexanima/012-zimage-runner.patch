@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,591 @@
+@@ -0,0 +1,594 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -278,7 +278,10 @@ new file mode 100644
 +static void timestep_embedding(f32 t, f32 *out, int dim = 256, int max_period = 10000) {
 +  int half = dim / 2;
 +  for (int i = 0; i < half; i++) {
-+    f32 freq = powf((f32)max_period, -2.0f * i / half);
++    // ⚠ Standard sinusoidal embedding uses exponent -2i/DIM (not -2i/half).
++    // The old code used -2i/half, decaying frequencies 2x too fast, so t_emb
++    // (and every adaLN modulation) was wrong at every timestep.
++    f32 freq = powf((f32)max_period, -2.0f * i / dim);
 +    f32 v = t * freq;
 +    out[i] = cosf(v); out[half + i] = sinf(v);
 +  }
@@ -541,11 +544,11 @@ new file mode 100644
 +    par_for(nImg < 32 ? 1 : nImg, [&](int t) {
 +      if (t >= nImg) return;
 +      const f32 *row = imgseq + (size_t)t * DIM;
-+      // z_image.hpp FinalLayer uses LayerNorm (ggml_norm: subtract mean), NOT RMSNorm.
-+      f32 mean = 0; for (int i = 0; i < DIM; i++) mean += row[i]; mean /= DIM;
-+      f32 ss = 0; for (int i = 0; i < DIM; i++) { f32 d = row[i] - mean; ss += d * d; }
-+      f32 inv = 1.0f / sqrtf(ss / DIM + 1e-6f);   // LayerNorm eps
-+      for (int i = 0; i < DIM; i++) normed[i] = (row[i] - mean) * inv;
++      // sd.cpp LayerNorm -> ggml_ext_layer_norm -> ggml_norm, which is RMSNorm
++      // style (NO mean subtraction). Keep it that way to match the CPU path.
++      f32 ss = 0; for (int i = 0; i < DIM; i++) ss += row[i] * row[i];
++      f32 inv = 1.0f / sqrtf(ss / DIM + 1e-6f);   // eps
++      for (int i = 0; i < DIM; i++) normed[i] = row[i] * inv;
 +      for (int i = 0; i < DIM; i++) modded[i] = normed[i] * (1.0f + scale[i]);
 +      linear(modded, out64, lin_w, lin_b, DIM, 64);
 +      // unpatchify: token t -> (iy=t/Wl, ix=t%Wl), 2x2 patch x 16 channels
