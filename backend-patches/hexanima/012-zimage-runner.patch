@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,598 @@
+@@ -0,0 +1,609 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -377,7 +377,11 @@ new file mode 100644
 +    }
 +    meta[M_FIRST] = bi == 0 ? 1 : 0; meta[M_REL] = bi + 1 == (int)blocks.size() ? 1 : 0;
 +    sync_clean(blob);
-+    if (!call_block(meta, w, blob, mod)) {
++    bool ok = call_block(meta, w, blob, mod);
++    // BUGFIX: dump was only written on failure (!call_block), so every "dump"
++    // was stale residue from the old 0x27 crash runs. Dump on the FIRST step
++    // for every block, whether or not the call succeeded.
++    if (g_dump_step) {
 +      char nm[64];
 +      snprintf(nm, sizeof nm, "x_%02d.bin", pk);
 +      dump_file(nm, blob.p + meta[M_X], (size_t)ntok * DIM * 4);
@@ -390,10 +394,18 @@ new file mode 100644
 +        dump_file(nm, blob.p + meta[M_T], (size_t)ntok * DIM * 2);
 +        snprintf(nm, sizeof nm, "mid_%02d.bin", pk);
 +        dump_file(nm, blob.p + meta[M_MID], (size_t)ntok * FFN * 2);
++        // attention internals: q/k/v/o fp16 tiles (x32 layout)
++        snprintf(nm, sizeof nm, "q_%02d.bin", pk);
++        dump_file(nm, blob.p + meta[M_Q], (size_t)ntok * DIM * 2);
++        snprintf(nm, sizeof nm, "k_%02d.bin", pk);
++        dump_file(nm, blob.p + meta[M_K], (size_t)ntok * DIM * 2);
++        snprintf(nm, sizeof nm, "v_%02d.bin", pk);
++        dump_file(nm, blob.p + meta[M_V], (size_t)ntok * DIM * 2);
++        snprintf(nm, sizeof nm, "o_%02d.bin", pk);
++        dump_file(nm, blob.p + meta[M_O], (size_t)ntok * DIM * 2);
 +      }
-+      return true;
 +    }
-+    return false;
++    if (!ok) return false;
 +  });
 +  sync_inval(blob);
 +  x32_to_rows((const f32 *)(blob.p + L.meta[M_X]), ntok, DIM, rows, ns);
@@ -555,11 +567,10 @@ new file mode 100644
 +      int iy = t / Wl, ix = t % Wl, k = 0;
 +      for (int py = 0; py < 2; py++) for (int px = 0; px < 2; px++) for (int ch = 0; ch < C; ch++) {
 +        int y = iy * 2 + py, x = ix * 2 + px;
-+        // NOTE: z_image.hpp forward_core applies `out = -out`, but that is
-+        // INSIDE the model before the sampler's c_out=-sigma. Experiment: the
-+        // sd.cpp flow sampler already encodes the sign in c_out, so do NOT
-+        // negate here. (Flip test 2026-12-21; revert if images get worse.)
-+        v[(size_t)ch * H * W + (size_t)y * W + x] = out64[k++];
++        // z_image.hpp forward_core applies `out = -out`; keep that here.
++        // Sign-flip experiment (commit 3f2eb19) still gave pure noise, so the
++        // -1 is NOT the cause -- restored.
++        v[(size_t)ch * H * W + (size_t)y * W + x] = out64[k++] * -1.0f;
 +      }
 +    });
 +  }
