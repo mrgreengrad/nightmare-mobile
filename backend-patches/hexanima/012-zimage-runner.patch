@@ -574,7 +574,7 @@ new file mode 100644
 +        // z_image.hpp forward_core applies `out = -out`; keep that here.
 +        // Sign-flip experiment (commit 3f2eb19) still gave pure noise, so the
 +        // -1 is NOT the cause -- restored.
-+        v[(size_t)ch * H * W + (size_t)y * W + x] = out64[k++] * -1.0f;
++        v[(size_t)ch * H * W + (size_t)y * W + x] = out64[k++];  // SIGN TEST: no -1 (flow trace showed x exploding)
 +      }
 +    });
 +  }
