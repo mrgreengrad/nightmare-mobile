@@ -194,7 +194,7 @@ diff --git a/src/model/diffusion/z_image.hpp b/src/model/diffusion/z_image.hpp
  #include "model/diffusion/model.hpp"
  #include "model_loader.h"
  
-@@ -675,9 +676,22 @@ namespace ZImage {
+@@ -690,10 +693,23 @@ namespace ZImage {
              GGML_ASSERT(diffusion_params.x != nullptr);
              GGML_ASSERT(diffusion_params.timesteps != nullptr);
 +            if (ZImageExtern::enabled()) {  // Nightmare dit/117: DiT on HexAnima v69 HMX kernels
@@ -223,6 +223,8 @@ diff --git a/src/model/diffusion/z_image.hpp b/src/model/diffusion/z_image.hpp
 +                dump("v_cpu.bin", out);
 +            }
 +            return out;
+         }
+ 
 diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
 --- a/src/pipeline/diffusion_engine.cpp
 +++ b/src/pipeline/diffusion_engine.cpp
