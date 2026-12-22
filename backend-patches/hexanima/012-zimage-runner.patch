@@ -377,7 +377,7 @@ new file mode 100644
 +    } else {
 +      build_mod(nullptr, nullptr, t_emb, mod);
 +    }
-+    meta[M_FIRST] = bi == 0 ? 1 : 0; meta[M_REL] = bi + 1 == (int)blocks.size() ? 1 : 0;
++    meta[M_FIRST] = 1; meta[M_REL] = bi + 1 == (int)blocks.size() ? 1 : 0;  /* A/B: cache_sync every block */
 +    sync_clean(blob);
 +    // CRITICAL: call_block returns 0 on SUCCESS, -1 on failure. Must compare ==0.
 +    // (The old `if (!call_block())` dump branch was correct; this refactor broke it,
