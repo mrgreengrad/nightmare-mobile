@@ -22,7 +22,7 @@ diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
 new file mode 100644
 --- /dev/null
 +++ b/zimage/hexagon/mega/blk.c
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,427 @@
 +/* One Anima DiT block (self-attn, cross-attn, MLP) on HMX, activations in crouton tiles, shared blob in DDR. */
 +#include <stdint.h>
 +#include <stdlib.h>
