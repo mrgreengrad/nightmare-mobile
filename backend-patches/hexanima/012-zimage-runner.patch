@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,635 @@
+@@ -0,0 +1,636 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -569,12 +569,13 @@ new file mode 100644
 +    const auto &nfin = g_glue.get("final_layer.adaLN_modulation.1.weight");
 +    const auto &nfb = g_glue.get("final_layer.adaLN_modulation.1.bias");
 +    const auto &lin_w = g_glue.get("final_layer.linear.weight"), &lin_b = g_glue.get("final_layer.linear.bias");
-+    f32 c[256], scale[DIM], normed[DIM], modded[DIM], out64[64];
++    f32 c[256], scale[DIM];
 +    // FinalLayer: c = silu(t_emb); scale = adaLN_modulation_1(c); x = modulate(norm_final(x), scale); linear(x)
 +    for (int i = 0; i < 256; i++) c[i] = t_emb[i] / (1.0f + expf(-t_emb[i]));
 +    linear(c, scale, nfin, nfb, 256, DIM);
 +    par_for(nImg < 32 ? 1 : nImg, [&](int t) {
 +      if (t >= nImg) return;
++      f32 normed[DIM], modded[DIM], out64[64];   /* per-thread: was shared across workers -> output raced/corrupted */
 +      const f32 *row = imgseq + (size_t)t * DIM;
 +      // sd.cpp LayerNorm -> ggml_ext_layer_norm -> ggml_norm, which is RMSNorm
 +      // style (NO mean subtraction). Keep it that way to match the CPU path.
