@@ -22,7 +22,7 @@ diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
 new file mode 100644
 --- /dev/null
 +++ b/zimage/hexagon/mega/blk.c
-@@ -0,0 +1,440 @@
+@@ -0,0 +1,446 @@
 +/* One Anima DiT block (self-attn, cross-attn, MLP) on HMX, activations in crouton tiles, shared blob in DDR. */
 +#include <stdint.h>
 +#include <stdlib.h>
@@ -438,7 +438,13 @@ new file mode 100644
 +    const gemm_geo_t gu = {NCB, NCB + 4, 0, Lu, 4, 4};
 +    gemm_run_geo(h16, ntok, DIM + 128, WB(W_UG), 20480, mid, vt, &e, &gu); } TICK();   /* 2*10240 */
 +  { if (!nolora) gemm_run(mid, ntok, 10240, WB(W_ADN), 128, Ld, vt);
-+    gemm_run_geo(mid, ntok, 10240, WB(W_DN), DIM, t16, vt, 0, 0); } TICK();   /* plain down (full K, no split) */
++    /* W_DN split-K x2: full K=10240 (kb=320) leaves RG=1 on 4 MB VTCM -> 44 MB weights are re-read for every 32-row group. */
++    /* Two K=5120 halves (kb=160) allow RG=6 (~6x less traffic); the 2nd half adds its fp16 partial onto the 1st output (mode 7). */
++    const int kb_dn = 160;   /* FFN/64 */
++    const gemm_geo_t d0 = {2 * kb_dn, 2 * kb_dn, 0, 0, 0, 0}, d1 = {2 * kb_dn, 2 * kb_dn, kb_dn, 0, 0, 0};
++    gemm_run_geo(mid, ntok, kb_dn * 32, WB(W_DN), DIM, t16, vt, 0, &d0);
++    gemm_epi_t eh; memset(&eh, 0, sizeof eh); eh.mode = 7;
++    gemm_run_geo(mid, ntok, kb_dn * 32, WB(W_DN), DIM, t16, vt, &eh, &d1); } TICK();
 +  { rnorm_t rn = {t16, gain + 11776, ns};  pool_run(p_rnorm, &rn);   /* ffn_norm2 (output norm) */
 +    rat_t   ra = {x, t16, gt_f, ns};       pool_run(p_resadd, &ra); } TICK();   /* x += tanh(gate_mlp)*norm(ffn) */
 +done:
@@ -788,7 +794,7 @@ diff --git a/zimage/hexagon/mega/gemm2.c b/zimage/hexagon/mega/gemm2.c
 new file mode 100644
 --- /dev/null
 +++ b/zimage/hexagon/mega/gemm2.c
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,219 @@
 +#include <string.h>
 +#include <hexagon_types.h>
 +#include <hexagon_protos.h>
@@ -896,6 +902,11 @@ new file mode 100644
 +    if (e && e->mode == 4) {
 +      const uint16_t *pv = (const uint16_t *)j->flush_dst_base + (j->dst_tile0 + (size_t)r * j->dst_stride_tiles) * 1024;
 +      for (int t = 0; t < 2; t++) k_resadd2_tile(e->x32 + ((j->flush_slab0 + r) * NCB + j->flush_cb0 + t) * 1024, (const uint16_t *)(tiles + t * 2048), pv + t * 1024, e->gate + (j->flush_cb0 + t) * 32);
++      continue;
++    }
++    if (e && e->mode == 7) {   /* Z-Image W_DN split-K: O += second-half tile (fp16 partial add in place) */
++      uint16_t *vo = (uint16_t *)j->flush_dst_base + (j->dst_tile0 + (size_t)r * j->dst_stride_tiles) * 1024;
++      for (int t = 0; t < 2; t++) k_addhf_tile(vo + t * 1024, (const uint16_t *)(tiles + t * 2048), vo + t * 1024);
 +      continue;
 +    }
 +    if (e && e->mode == 5) {
@@ -1348,7 +1359,7 @@ diff --git a/zimage/hexagon/mega/kern.c b/zimage/hexagon/mega/kern.c
 new file mode 100644
 --- /dev/null
 +++ b/zimage/hexagon/mega/kern.c
-@@ -0,0 +1,656 @@
+@@ -0,0 +1,666 @@
 +#include <hexagon_types.h>
 +#include <hexagon_protos.h>
 +#include <string.h>
@@ -1683,6 +1694,16 @@ new file mode 100644
 +  }
 +}
 +
++void k_addhf_tile(uint16_t *dst, const uint16_t *a, const uint16_t *b) {   /* dst = a + b (fp16 via fp32; K-split partial add) */
++  const HVX_Vector *va = (const HVX_Vector *)a, *vb = (const HVX_Vector *)b; HVX_Vector *d = (HVX_Vector *)dst;
++  for (int p = 0; p < 16; p++) {
++    const HVX_VectorPair w = widen_hf(va[p]), q = widen_hf(vb[p]);
++    const HVX_Vector lo = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(w), Q6_V_lo_W(q));
++    const HVX_Vector hi = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(w), Q6_V_hi_W(q));
++    d[p] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(hi, lo));
++  }
++}
++
 +void k_resadd2_tile(float *xs, const uint16_t *t16, const uint16_t *prev, const float *gate) {   /* x += gate*(t + prev) */
 +  const HVX_Vector g = *(const HVX_Vector *)gate; const HVX_Vector *ts = (const HVX_Vector *)t16, *pv = (const HVX_Vector *)prev;
 +  for (int p = 0; p < 16; p++) {
@@ -2009,7 +2030,7 @@ diff --git a/zimage/hexagon/mega/kern.h b/zimage/hexagon/mega/kern.h
 new file mode 100644
 --- /dev/null
 +++ b/zimage/hexagon/mega/kern.h
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,60 @@
 +#pragma once
 +#include <stdint.h>
 +#include <stddef.h>
@@ -2047,6 +2068,7 @@ new file mode 100644
 +void k_resadd_tile(float *x32tile, const uint16_t *t16tile, const float *gate32);   /* x += gate*t for one 32x32 tile */
 +void k_rmsrope_head(uint16_t *x4, const float *gain, const float *cosT, const float *sinT, int rope, float qscale);   /* one head: 4 contiguous tiles in place */
 +void k_resadd2_tile(float *x32tile, const uint16_t *t16tile, const uint16_t *prev16tile, const float *gate32);
++void k_addhf_tile(uint16_t *dst, const uint16_t *a, const uint16_t *b);   /* dst = a + b (fp16) */
 +
 +/* MOSS-Image additions */
 +void k_rms_prep(HVX_Vector *M, HVX_Vector *N, const float *w, const float *shift, const float *scale);   /* M = w*(1+scale), N = shift */
