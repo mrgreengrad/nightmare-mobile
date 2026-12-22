@@ -437,6 +437,7 @@ new file mode 100644
 +  auto cb = readfile(root + "/ctx.bin");
 +  std::vector<int> cs; read_shape(root + "/ctx.shape", cs);
 +  if (xb.empty() || tb.empty() || cb.empty()) return false;
++  dump_file("x_input.bin", xb.data(), xb.size());   // raw latent input of this step (for VAE isolation)
 +  const f32 sigma = ((const f32 *)tb.data())[0];
 +  { double xr = 0; const f32 *xp = (const f32 *)xb.data();
 +    for (size_t i = 0; i < xb.size() / 4; i++) xr += (double)xp[i] * xp[i];
