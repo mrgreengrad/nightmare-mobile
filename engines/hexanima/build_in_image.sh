@@ -28,6 +28,13 @@ skel() {
   local D=/hx/$1 O=$OUT/$2 MODE=$3 B=$TMP/$2
   rm -rf "$B"; mkdir -p "$B" "$O"
   "$S/ipc/fastrpc/qaic/bin/qaic" -mdll -I"$S/incs/stddef" -I"$S/incs" -I"$S/ipc/fastrpc/incs" "$D/mega.idl" -o "$B"
+  # ⚠ Force CDSP to load a FRESH skel instead of a stale cached module. fastrpc keys the
+  # dlopen cache by (so name, _modver); a cached libmega_skel.so kept Fault PC 0x9a60 even
+  # after the file was replaced. Bump _modver in every qaic-generated URI (host stub header
+  # and DSP skel source) so this build is a distinct module. Keep all trees in sync: the
+  # zimage runner links the MOSS stub, so moss/ mega.h must carry the same modver.
+  sed -i -E 's/_modver=[0-9]+\.[0-9]+/_modver=9.9/g' "$B"/mega.h "$B"/mega_skel.c "$B"/mega_stub.c 2>/dev/null || true
+  grep -h -o '_modver=[0-9.]*' "$B"/mega.h "$B"/mega_stub.c 2>/dev/null | sort -u | tr '\n' ' '; echo "(modver $2)"
   local INC="-I$S/incs -I$S/incs/stddef -I$S/ipc/fastrpc/incs -I$S/rtos/qurt/computev69/include/qurt -I$S/rtos/qurt/computev69/include/posix -I$B -I$QHL -I$S/libs/qhl_hvx/inc/internal -I$S/utils/examples"
   local f a srcs="mega_imp.c gemm.c stream.c copybw.c powermax.c kern.c ktest.c pool.c gemm2.c gtest.c blk.c hmx8.S hmxacc.S"
   [ -f "$D/hmxv73.c" ] && srcs="$srcs hmxv73.c"
