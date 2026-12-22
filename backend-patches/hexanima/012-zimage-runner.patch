@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,636 @@
+@@ -0,0 +1,660 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -56,8 +56,9 @@ new file mode 100644
 +static const int SEQ_MULTI = 32;
 +static const size_t BLK_PACK = 208531456;   // W_TOTAL from blk_meta.h
 +
++static int g_cputh = 4;   /* ZIMAGE_CPUTH: host worker threads for embedders (default 4) */
 +template <class F> static void par_for(int n, F f) {
-+  int nt = n < 4 ? n : 4; if (nt < 2) { for (int i = 0; i < n; i++) f(i); return; }
++  int nt = n < g_cputh ? n : g_cputh; if (nt < 2) { for (int i = 0; i < n; i++) f(i); return; }
 +  std::vector<std::thread> th;
 +  for (int t = 0; t < nt; t++) th.emplace_back([&, t] { for (int i = t; i < n; i += nt) f(i); });
 +  for (auto &x : th) x.join();
@@ -138,6 +139,8 @@ new file mode 100644
 +static bool g_dump_step = false;
 +static int g_dump_step_n = 0;   // ZIMAGE_DUMP_STEP: which step to dump (default 0)
 +static bool g_log_steps = false;  // ZIMAGE_LOG_BLOCKS: per-block x_rms
++static int g_nw = 3;              // ZIMAGE_NW: HMX pool workers (1..5, default 3)
++static bool g_prof = false;       // ZIMAGE_PROF: per-block / per-stage timings
 +static void dump_file(const char *name, const void *p, size_t n) {
 +  if (!g_dump_step) return;
 +  FILE *f = fopen((g_dump + "/" + name).c_str(), "wb");
@@ -263,8 +266,8 @@ new file mode 100644
 +  return ok;
 +}
 +
-+static int call_block(int *meta, Buf &w, Buf &blob, const f32 *mod) {
-+  int times[32], rc = 0;
++static int call_block(int *meta, Buf &w, Buf &blob, const f32 *mod, int *times_out) {
++  int times[32], rc = 0; memset(times, 0, sizeof times);
 +  if (!map_buf(w)) return -1;
 +  // ⚠ Modulation goes through the blob (M_MOD), not the RPC sequence — 92160 B
 +  // exceeds the qaic marshal limit and mega_block returned 0x27. Write it into
@@ -273,6 +276,7 @@ new file mode 100644
 +  sync_clean(blob);
 +  int r = mega_block(g_h, meta, M_NMETA, w.fd, blob.fd, nullptr, 0, times, 32, &rc);
 +  if (r || rc) { fprintf(stderr, "mega_block r=0x%x rc=%d errno=%d\n", r, rc, errno); return -1; }
++  if (times_out) memcpy(times_out, times, sizeof times);
 +  return 0;
 +}
 +
@@ -358,7 +362,7 @@ new file mode 100644
 +                       Buf &blob) {
 +  int ns = ntok / 32;
 +  int meta[M_NMETA]; for (int i = 0; i < M_NMETA; i++) meta[i] = L.meta[i];
-+  meta[M_NW] = 3; meta[M_NCB] = 120; meta[M_MODE] = 1;   // nolora
++  meta[M_NW] = g_nw; meta[M_NCB] = 120; meta[M_MODE] = 1;   // nolora
 +  meta[M_NTOK] = ntok; meta[M_NVALID] = ntok;
 +  rows_to_x32(rows, ntok, DIM, (f32 *)(blob.p + L.meta[M_X]), ns);
 +  std::vector<std::string> files;
@@ -382,7 +386,15 @@ new file mode 100644
 +    // CRITICAL: call_block returns 0 on SUCCESS, -1 on failure. Must compare ==0.
 +    // (The old `if (!call_block())` dump branch was correct; this refactor broke it,
 +    // causing every run_blocks to stop after the first block -> 29 layers skipped.)
-+    bool ok = (call_block(meta, w, blob, mod) == 0);
++    int bt[32]; memset(bt, 0, sizeof bt);
++    bool ok = (call_block(meta, w, blob, mod, bt) == 0);
++    if (g_prof && ok) {
++      double tt[10], sum = 0; for (int i = 0; i < 10; i++) { tt[i] = bt[i] / 1000.0; sum += tt[i]; }
++      fprintf(stderr, "ZT pk=%02d tot=%.1fms ln=%.1f qkv=%.1f attn=%.1f o=%.1f ran=%.1f fln=%.1f ug=%.1f dn=%.1f rfn=%.1f | as=%.1f qk=%.1f pv=%.1f sc=%.1f wt=%.1f fl=%.1f\n",
++              pk, sum, tt[0], tt[2], tt[3], tt[4], tt[5], tt[6], tt[7], tt[8], tt[9],
++              bt[17] / 1000.0, bt[18] / 1000.0, bt[19] / 1000.0, bt[20] / 1000.0, bt[21] / 1000.0, bt[22] / 1000.0);
++      fflush(stderr);
++    }
 +    // CRITICAL: DSP writes into the pinned blob; must invalidate CPU cache
 +    // BEFORE dumping, otherwise we dump stale pre-call data. (The normal
 +    // sync_inval happens after the lambda below -- too late for dumps.)
@@ -428,6 +440,7 @@ new file mode 100644
 +
 +static bool render_step(const std::string &root, int n, const std::string &packdir) {
 +  g_dump_step = !g_dump.empty() && n == g_dump_step_n;
++  double tt_emb = 0, tt_cap = 0, tt_x = 0, tt_ref = 0, tt_main = 0, tt_fin = 0, tp_mark = now();
 +  // read inputs
 +  std::vector<int> xs; if (!read_shape(root + "/x.shape", xs)) return false;
 +  // ggml order [W,H,C]; Z-Image latent [C=16][H][W]
@@ -448,6 +461,7 @@ new file mode 100644
 +
 +  // t_embedder -> [256]
 +  f32 t_emb[256]; t_embed(sigma, t_emb);
++  tt_emb = now() - tp_mark; tp_mark = now();
 +
 +  // cap_embedder: txt [nTxt][2560] -> [nTxt][3840] (RMSNorm then Linear)
 +  std::vector<f32> txt((size_t)ntok * DIM, 0);   // padded to ntok (text at front)
@@ -470,6 +484,7 @@ new file mode 100644
 +      linear(normed.data() + (size_t)t * CAP_DIM, txt.data() + (size_t)t * DIM, cw1, cb1, CAP_DIM, DIM);
 +    });
 +  }
++  tt_cap = now() - tp_mark; tp_mark = now();
 +  // text pad tokens: cap_pad_token for positions [nTxt, nTxt_pad)
 +  {
 +    const auto &pad = g_glue.get("cap_pad_token");
@@ -504,6 +519,7 @@ new file mode 100644
 +      memcpy(img.data() + (size_t)(nImg + j) * DIM, pad.data(), DIM * 4);
 +  }
 +
++  tt_x = now() - tp_mark; tp_mark = now();
 +  // blob: use the larger ntok (text and img each padded to their own multiple of 32)
 +  int nTxtPad = (nTxt % SEQ_MULTI == 0) ? 0 : (SEQ_MULTI - nTxt % SEQ_MULTI);
 +  int nImgPadded = nImg + ((nImg % SEQ_MULTI == 0) ? 0 : (SEQ_MULTI - nImg % SEQ_MULTI));
@@ -545,6 +561,7 @@ new file mode 100644
 +    std::vector<int> bl = {32, 33}; std::vector<bool> ad = {true, true};
 +    run_blocks(bl, ad, img.data(), nImgPadded, t_emb, L, blob);
 +  }
++  tt_ref = now() - tp_mark; tp_mark = now();
 +  // concat txt + img -> [ntok][DIM]
 +  std::vector<f32> seq((size_t)ntok * DIM, 0);
 +  memcpy(seq.data(), txt.data(), (size_t)(nTxt + nTxtPad) * DIM * 4);
@@ -561,6 +578,7 @@ new file mode 100644
 +    run_blocks(bl, ad, seq.data(), ntok, t_emb, L, blob);
 +  }
 +
++  tt_main = now() - tp_mark; tp_mark = now();
 +  // final layer: on img part of seq [nTxtPad+nTxt .. +nImg]
 +  std::vector<f32> v((size_t)C * H * W, 0);
 +  {
@@ -597,6 +615,8 @@ new file mode 100644
 +    });
 +  }
 +
++  tt_fin = now() - tp_mark;
++  if (g_prof) { fprintf(stderr, "ZPROF ntok=%d t_emb=%.2fs cap_emb=%.2fs x_emb=%.2fs refiners=%.2fs main30=%.2fs final=%.2fs total=%.2fs\n", ntok, tt_emb, tt_cap, tt_x, tt_ref, tt_main, tt_fin, tt_emb + tt_cap + tt_x + tt_ref + tt_main + tt_fin); fflush(stderr); }
 +  { double vr = 0; for (size_t i = 0; i < v.size(); i++) vr += (double)v[i] * v[i];
 +    fprintf(stderr, "ZSTEP sigma=%.4f ntok=%d v_rms=%.4f\n", sigma, ntok, sqrt(vr / v.size())); fflush(stderr); }
 +  writefile(root + "/v.bin", v.data(), v.size() * 4);
@@ -612,6 +632,9 @@ new file mode 100644
 +  { const char *dd = getenv("ZIMAGE_DUMP"); if (dd) { g_dump = dd; mkdir(g_dump.c_str(), 0777); } }
 +  { const char *ds = getenv("ZIMAGE_DUMP_STEP"); if (ds) g_dump_step_n = atoi(ds); }
 +  { const char *lb = getenv("ZIMAGE_LOG_BLOCKS"); g_log_steps = lb && atoi(lb) > 0; }
++  { const char *v; if ((v = getenv("ZIMAGE_NW"))) { g_nw = atoi(v); if (g_nw < 1) g_nw = 1; if (g_nw > 5) g_nw = 5; } }
++  { const char *v; if ((v = getenv("ZIMAGE_CPUTH"))) { g_cputh = atoi(v); if (g_cputh < 1) g_cputh = 1; if (g_cputh > 8) g_cputh = 8; } }
++  { const char *v; g_prof = (v = getenv("ZIMAGE_PROF")) && atoi(v) > 0; }
 +  rpcmem_init();
 +  struct remote_rpc_control_unsigned_module ud = {CDSP_DOMAIN_ID, 1};
 +  remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &ud, sizeof ud);
