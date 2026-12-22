@@ -46,7 +46,10 @@ new file mode 100644
 +/* backend-patches/hexanima/007: MOSS tree 4MB VTCM fallback (SM7475 / 7+ Gen 2, v69).
 +   8 MB devices keep HexAnima's original offsets; 4 MB devices shrink tables, bias and self-test to fit. */
 +static size_t g_vt_size = 8u << 20;
-+#define VT_TAB (g_vt_size - (1u << 20))   /* tables in the top 1 MB of whatever VTCM we got */
++#define VT_TAB (g_vt_size - (512u << 10))   /* tables in the top 512 KB of whatever VTCM we got
++   (was 1 MB: on 4 MB VTCM that left 3 MB for GEMM, but Z-Image W_DN (kb=320, RG=1) uses
++    RG*(slabB+8192)+2*panelB = 3,284,992 B and silently overwrote the exp table g_et at 3 MB,
++    corrupting softmax in every block after the first. 512 KB leaves 3.5 MB for GEMM + 388 KB tables + scratch.) */
 +#define VT_BIAS (g_vt_size - 4096)   /* v73+ HMX drain bias/scale block (hmxv73.c): the last 4 KB. Above the tables + scratch (7 MB .. 7 MB + 392 KB) and the self-test
 +                                         tiles (8 MB - 16 KB .. 8 MB - 10 KB); gemm2 stays below 7 MB - 64 KB; attn_run takes 2 KB x (17 nkb + 5) from 0, which reaches
 +                                         8 MB - 4 KB only at nkb >= 241, where it overflows the 8 MB anyway (it must stay below VT_TAB: nkb <= 210, 6720 tokens) */
@@ -935,7 +938,7 @@ new file mode 100644
 +  const int half = epi && (epi->mode == 5 || epi->mode == 6), onb = half ? nb / 2 : nb;   /* mode 5: one output tile per panel */
 +  const size_t slabB = (size_t)kb * 2048, panelB = (size_t)kb * 4096;
 +  /* 007: budget = (VTCM - 1 MB tables) minus 2 weight panels and out buffers, equalised over the groups */
-+  int budget = (int)(g_vtcm_bytes - (1u << 20)) - 2 * (int)panelB - 65536; int RGmax = budget / (int)(slabB + 8192); if (RGmax < 1) RGmax = 1;
++  int budget = (int)(g_vtcm_bytes - (512u << 10)) - 2 * (int)panelB - 65536; int RGmax = budget / (int)(slabB + 8192); if (RGmax < 1) RGmax = 1;   /* 512 KB reserve = VT_TAB (Z-Image tables: exp + 2 swiglu) */
 +  int ngr = (rs + RGmax - 1) / RGmax; int RG = (rs + ngr - 1) / ngr;
 +  uint8_t *act = vtcm, *wb[2] = {vtcm + (size_t)RG * slabB, vtcm + (size_t)RG * slabB + panelB};
 +  uint8_t *ob[2] = {wb[1] + panelB, wb[1] + panelB + (size_t)RG * 4096};
