@@ -377,7 +377,7 @@ new file mode 100644
 +    } else {
 +      build_mod(nullptr, nullptr, t_emb, mod);
 +    }
-+    meta[M_FIRST] = 1; meta[M_REL] = bi + 1 == (int)blocks.size() ? 1 : 0;  /* A/B: cache_sync every block */
++    meta[M_FIRST] = bi == 0 ? 1 : 0; meta[M_REL] = bi + 1 == (int)blocks.size() ? 1 : 0;
 +    sync_clean(blob);
 +    // CRITICAL: call_block returns 0 on SUCCESS, -1 on failure. Must compare ==0.
 +    // (The old `if (!call_block())` dump branch was correct; this refactor broke it,
@@ -396,7 +396,7 @@ new file mode 100644
 +      dump_file(nm, blob.p + meta[M_X], (size_t)ntok * DIM * 4);
 +      snprintf(nm, sizeof nm, "mod_%02d.bin", pk);
 +      dump_file(nm, mod, 6 * DIM * 4);
-+      if (pk == 0 || pk == 30 || pk == 32) {
++      if (pk == 0 || pk == 1 || pk == 30 || pk == 32) {
 +        snprintf(nm, sizeof nm, "h_%02d.bin", pk);
 +        dump_file(nm, blob.p + meta[M_H], (size_t)ntok * DIM * 2);
 +        snprintf(nm, sizeof nm, "t_%02d.bin", pk);
