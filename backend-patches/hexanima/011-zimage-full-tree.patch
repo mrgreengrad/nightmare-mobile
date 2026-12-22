@@ -22,7 +22,7 @@ diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
 new file mode 100644
 --- /dev/null
 +++ b/zimage/hexagon/mega/blk.c
-@@ -0,0 +1,423 @@
+@@ -0,0 +1,424 @@
 +/* One Anima DiT block (self-attn, cross-attn, MLP) on HMX, activations in crouton tiles, shared blob in DDR. */
 +#include <stdint.h>
 +#include <stdlib.h>
@@ -404,8 +404,9 @@ new file mode 100644
 +  const int nolora = meta[M_MODE] == 1;                    /* Z-Image has no LoRA */
 +  if (!nolora) gemm_run(h16, ntok, DIM, WB(W_AQKV), 384, Lq, vt); TICK();
 +  { gemm_epi_t e; memset(&e, 0, sizeof e); e.mode = 3; e.rope = 1; e.gain = gain; e.cosT = cosT; e.sinT = sinT;
++    e.qscale = 0.08838834764831845f;   /* 1/sqrt(128) on Q: restores attention score scaling */
 +    gemm_run_geo(h16, ntok, DIM + 128, WB(W_Q), DIM, q16, vt, &e, &gq);
-+    e.gain = gain + 128; gemm_run_geo(h16, ntok, DIM + 128, WB(W_K), DIM, k16, vt, &e, &gk);
++    e.gain = gain + 128; e.qscale = 1.0f; gemm_run_geo(h16, ntok, DIM + 128, WB(W_K), DIM, k16, vt, &e, &gk);
 +    gemm_run_geo(h16, ntok, DIM + 128, WB(W_V), DIM, v16, vt, 0, &gv); } TICK();
 +  attn_run(q16, k16, v16, o16, ns, ntok, meta[M_NVALID], vt); TICK();
 +  { if (!nolora) gemm_run(o16, ntok, DIM, WB(W_AO), 128, Lo, vt);
@@ -574,14 +575,12 @@ diff --git a/zimage/hexagon/mega/build.sh b/zimage/hexagon/mega/build.sh
 new file mode 100644
 --- /dev/null
 +++ b/zimage/hexagon/mega/build.sh
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,13 @@
 +#!/bin/bash
 +# docker run --rm --platform linux/amd64 -v $PWD:/work -v ~/anima-npu/sdk/qairt/2.28.0.241029:/qairt:ro ghcr.io/snapdragon-toolchain/arm64-android:v0.8 bash /work/build.sh
 +set -e
 +S=/opt/hexagon/6.7.0.0; T=$S/tools/HEXAGON_Tools/21.0.04/Tools; cd /work; mkdir -p out
 +$S/ipc/fastrpc/qaic/bin/qaic -mdll -I$S/incs/stddef -I$S/incs -I$S/ipc/fastrpc/incs mega.idl -o out
-+# ⚠ Force CDSP to reload this skel: bump _modver in qaic-generated URI. The DSP caches libmega_skel.so by (name,modver); a stale cached module keeps Fault PC 0x9a60 even after file replacement. Changing modver makes it a new module.
-+sed -i 's/_modver=1\.0/_modver=9.9/g' out/mega.h out/mega_skel.c out/mega_stub.c 2>/dev/null || true
 +INC="-I$S/incs -I$S/incs/stddef -I$S/ipc/fastrpc/incs -I$S/rtos/qurt/computev69/include/qurt -I$S/rtos/qurt/computev69/include/posix -Iout -Iqhl_hmx/inc/qhblas_hmx -I$S/libs/qhl_hvx/inc/internal -I$S/utils/examples"
 +HF="-G0 -mv69 -mhvx -mhvx-length=128B -mhmx -O2 -fPIC -DUSE_OS_QURT -D_HAS_EXCEPTIONS=0 -w $INC"
 +for f in mega_imp.c gemm.c stream.c copybw.c powermax.c kern.c ktest.c pool.c gemm2.c gtest.c blk.c out/mega_skel.c qhl_hmx/src/qhblas_hmx/*.c qhl_hmx/src/qhblas_hmx/*.S hmx8.S hmxacc.S hmxv73.c; do $T/bin/hexagon-clang $HF -c $f -o out/$(basename $f).o; done
@@ -867,7 +866,7 @@ new file mode 100644
 +  HVX_Vector *v = (HVX_Vector *)tile;
 +  for (int q = 0; q < 32; q++) v[q] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v[q], sv));
 +}
-+static void job_fn(void *a, int idx, int n) {
+++static void job_fn(void *a, int idx, int n) {
 +  job_t *j = (job_t *)a;
 +  if (j->in.bytes) split_copy(&j->in, idx, n);
 +  if (j->in2.bytes) split_copy(&j->in2, idx, n);
@@ -899,7 +898,7 @@ new file mode 100644
 +    if (e && e->mode == 3 && (j->flush_cb0 & 2)) {   /* second panel of a head: all 4 tiles are in O now */
 +      const size_t slab = j->flush_slab0 + r;
 +      uint16_t *x4 = (uint16_t *)j->flush_dst_base + ((slab * (size_t)j->dst_stride_tiles) + j->flush_cb0 - 2) * 1024;
-+      k_rmsrope_head(x4, e->gain, e->rope ? e->cosT + slab * 2048 : 0, e->rope ? e->sinT + slab * 2048 : 0, e->rope);
++      k_rmsrope_head(x4, e->gain, e->rope ? e->cosT + slab * 2048 : 0, e->rope ? e->sinT + slab * 2048 : 0, e->rope, e->qscale);
 +    }
 +  }
 +}
@@ -992,7 +991,7 @@ diff --git a/zimage/hexagon/mega/gemm2.h b/zimage/hexagon/mega/gemm2.h
 new file mode 100644
 --- /dev/null
 +++ b/zimage/hexagon/mega/gemm2.h
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,28 @@
 +#pragma once
 +#include <stdint.h>
 +#include <stddef.h>
@@ -1008,6 +1007,7 @@ new file mode 100644
 +  const uint16_t *tabs;                 /* mode 5: SiTU tables (3 x 64 KB), scr = 12 vectors per worker */
 +  const uint16_t *prev;                 /* mode 4: residual with a K-split partial: x += gate*(tile + prev tile) */
 +  const float *gain, *cosT, *sinT; int rope;   /* mode 3: per-head RMSNorm(+RoPE) on q/k once both panels of a head are written (O = DDR output) */
++  float qscale;                  /* mode 3: Q-norm scale 1/sqrt(128) (K=1.0): restores missing attention score scaling */
 +} gemm_epi_t;
 +typedef struct { int lda, ldw, kofs; const uint16_t *A2; int lda2, nk2; } gemm_geo_t;   /* A2: the last nk2 K tiles of every A slab come from a second matrix (LoRA down result), lda2 = tiles per slab row of A2 */   /* tiles per A slab row, tiles per W n-block, first k tile of this (partial) K range */
 +void gemm_run_geo(const uint16_t *A, int M, int K, const uint16_t *W, int N, uint16_t *O, uint8_t *vtcm, const gemm_epi_t *epi, const gemm_geo_t *geo);
@@ -1332,7 +1332,7 @@ diff --git a/zimage/hexagon/mega/kern.c b/zimage/hexagon/mega/kern.c
 new file mode 100644
 --- /dev/null
 +++ b/zimage/hexagon/mega/kern.c
-@@ -0,0 +1,655 @@
+@@ -0,0 +1,656 @@
 +#include <hexagon_types.h>
 +#include <hexagon_protos.h>
 +#include <string.h>
@@ -1533,7 +1533,7 @@ new file mode 100644
 +  }
 +}
 +
-+void k_rmsrope_head(uint16_t *x4, const float *gain, const float *cosT, const float *sinT, int rope) {   /* one head = 4 contiguous tiles */
++void k_rmsrope_head(uint16_t *x4, const float *gain, const float *cosT, const float *sinT, int rope, float qscale) {   /* one head = 4 contiguous tiles */
 +  /* x: 64 tiles (cb) of one slab; heads = 4 consecutive cb. cosT/sinT: 2 tiles (cb j of the first half) of 32 rows x 32 fp32 */
 +  const HVX_Vector inv = splat_f(1.0f / 128.f), eps = splat_f(g_rope_eps);
 +  HVX_Vector *xv = (HVX_Vector *)x4;
@@ -1547,8 +1547,9 @@ new file mode 100644
 +      }
 +      const HVX_Vector ra = rsqrt_sf(QF2SF(Q6_Vqf32_vadd_Vqf32Vsf(MULSF(QF2SF(lane_sum(qa)), inv), eps))), rb = rsqrt_sf(QF2SF(Q6_Vqf32_vadd_Vqf32Vsf(MULSF(QF2SF(lane_sum(qb)), inv), eps)));
 +      HVX_Vector na[4], nb[4];
++      const HVX_Vector vs = splat_f(qscale);   /* Z-Image attention score scale */
 +      for (int j = 0; j < 4; j++) {
-+        const HVX_Vector g = *(const HVX_Vector *)(gain + j * 32);
++        const HVX_Vector g = QF2SF(MULSF(*(const HVX_Vector *)(gain + j * 32), vs));  /* Q *= 1/sqrt(128) */
 +        na[j] = QF2SF(MULSF(QF2SF(MULSF(a[j], ra)), g)); nb[j] = QF2SF(MULSF(QF2SF(MULSF(b[j], rb)), g));
 +      }
 +      if (rope) {
@@ -2028,7 +2029,7 @@ new file mode 100644
 +/* transpose one 32x32 fp16 tile between the paired-row layouts: dst[(d/2)*64+key*2+(d&1)] = src[(key/2)*64+d*2+(key&1)] */
 +void k_transpose_tile(const uint16_t *src, uint16_t *dst);
 +void k_resadd_tile(float *x32tile, const uint16_t *t16tile, const float *gate32);   /* x += gate*t for one 32x32 tile */
-+void k_rmsrope_head(uint16_t *x4, const float *gain, const float *cosT, const float *sinT, int rope);   /* one head: 4 contiguous tiles in place */
++void k_rmsrope_head(uint16_t *x4, const float *gain, const float *cosT, const float *sinT, int rope, float qscale);   /* one head: 4 contiguous tiles in place */
 +void k_resadd2_tile(float *x32tile, const uint16_t *t16tile, const uint16_t *prev16tile, const float *gate32);
 +
 +/* MOSS-Image additions */
