@@ -1,3 +1,13 @@
+diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
+index 7552362..bf2c91a 100644
+--- a/moss/hexagon/mega/kern.h
++++ b/moss/hexagon/mega/kern.h
+@@ -1,4 +1,5 @@
+ #pragma once
++/* 013: Z-Image split-K epilogue (gemm_epi_t.addprev) is applied to zimage/hexagon/mega only. */
+ /* Z-Image kernel tree is generated from this MOSS tree (see backend-patches/hexanima/011):
+    cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
+ #include <stdint.h>
 diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
 index a7b056d..6a8c5c3 100644
 --- a/zimage/hexagon/mega/blk.c
