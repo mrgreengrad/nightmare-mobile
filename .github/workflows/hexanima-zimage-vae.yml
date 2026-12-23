@@ -115,12 +115,12 @@ jobs:
           W="$RUNNER_TEMP/ctx"; mkdir -p "$W"; cd "$W"
           T=$TILE; PX=$((T * 8)); N=zimage_vae_${PX}
           echo "::group::export $N.onnx (T=$T)"
-          python -I "$GITHUB_WORKSPACE/engines/hexanima/export_vae_zimage.py" "$RUNNER_TEMP/vae/vae.safetensors" "$N.onnx" "$T"
+          # CALIB_DIR: 16 calibration draws at the real decoder input scale (latents/0.3611+0.1159), not N(0,1)
+          CALIB_DIR="$PWD" python -I "$GITHUB_WORKSPACE/engines/hexanima/export_vae_zimage.py" "$RUNNER_TEMP/vae/vae.safetensors" "$N.onnx" "$T"
           ls -l "$N.onnx"
           echo "::endgroup::"
           echo "::group::qairt-converter + qairt-quantizer w8a8"
           qairt-converter --onnx_no_simplification --input_network "$N.onnx" --output_path "$N.dlc" --preserve_io_datatype z img
-          echo "$PWD/$N.onnx.z.bin" > calib.txt
           qairt-quantizer --input_dlc "$N.dlc" --output_dlc "${N}_int.dlc" --input_list calib.txt \
             --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 32 --preserve_io_datatype
           cp "${N}_int.dlc" "$N.dlc"
