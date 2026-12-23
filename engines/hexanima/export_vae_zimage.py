@@ -156,3 +156,21 @@ else:
 z.numpy().tofile(out + ".z.bin")
 if not os.environ.get("NOREF"):
     ref.numpy().tofile(out + ".ref.bin")
+# Calibration samples for qairt-quantizer when CALIB_DIR is set: the decoder's REAL input is not the
+# exporter's N(0,1) probe z but the sampler's diffusion latent l (std ~1) decoded as z = l / 0.3611 + 0.1159
+# (FLUX-VAE scaling). Calibrating on N(0,1) under-ranged the activations and clipped real latents (the whole
+# picture came out at ~0.58 contrast of the CPU decode). 16 draws at the true scale/shift.
+if os.environ.get("CALIB_DIR"):
+    import numpy as _np
+    _d = os.environ["CALIB_DIR"]
+    _rng = _np.random.default_rng(0)
+    _lines = []
+    for _i in range(16):
+        _lat = _rng.standard_normal((1, 16, T, T), dtype=_np.float32)
+        _z = (_lat / _np.float32(0.3611) + _np.float32(0.1159)).astype(_np.float32)
+        _p = os.path.join(_d, "calib_z_%d.bin" % _i)
+        _z.tofile(_p)
+        _lines.append(_p)
+    with open(os.path.join(_d, "calib.txt"), "w") as _f:
+        _f.write("\n".join(_lines) + "\n")
+    print("calib: 16 x", (1, 16, T, T), "std", float(_z.std()), "mean", float(_z.mean()))
