@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,663 @@
+@@ -0,0 +1,662 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -456,10 +456,9 @@ new file mode 100644
 +    for (size_t i = 0; i < xb.size() / 4; i++) xr += (double)xp[i] * xp[i];
 +    fprintf(stderr, "ZIN sigma=%.4f x_rms=%.4f\n", sigma, sqrt(xr / (xb.size() / 4))); fflush(stderr); }
 +  int nTxtReal = cs.size() >= 2 ? cs[0] : (int)(cb.size() / (CAP_DIM * 4));
-+  // Z-Image's text refiner/sequence was validated with a 128-token caption window (cap_pad_token fills the tail).
-+  // Short prompts (29 real tokens -> padded 32) land on a different ntok / RoPE layout and drive the DiT into a
-+  // repeating-grid attractor; pad every caption to at least 128 tokens so ntok depends only on the image size.
-+  int nTxt = nTxtReal < 128 ? 128 : nTxtReal;
++  // Match sd.cpp Rope::gen_z_image_ids: caption padded to SEQ_MULTI_OF (32) with cap_pad_token,
++  // and ALL padded_context_len text positions get RoPE axis0 = t+1 (including the pad tail).
++  int nTxt = nTxtReal + ((SEQ_MULTI - nTxtReal % SEQ_MULTI) % SEQ_MULTI);
 +  int Hl = H / PATCH, Wl = W / PATCH, nImg = Hl * Wl;
 +  int N = nImg + nTxt, ntok = (N + SEQ_MULTI - 1) / SEQ_MULTI * SEQ_MULTI;
 +
@@ -525,7 +524,7 @@ new file mode 100644
 +
 +  tt_x = now() - tp_mark; tp_mark = now();
 +  // blob: use the larger ntok (text and img each padded to their own multiple of 32)
-+  int nTxtPad = 0;   // nTxt already includes the cap_pad_token tail
++  int nTxtPad = nTxt - nTxtReal;
 +  int nImgPadded = nImg + ((nImg % SEQ_MULTI == 0) ? 0 : (SEQ_MULTI - nImg % SEQ_MULTI));
 +  int ntokMax = std::max(ntok, std::max(nTxt + nTxtPad, nImgPadded));
 +  Layout L = make_layout(ntokMax);
@@ -560,7 +559,7 @@ new file mode 100644
 +  // noise refiner x2 on img (with adaLN), token count = nImgPadded
 +  {
 +    // image-only refiner still uses the FULL sequence's axis-0 index (= padded txt len + 1)
-+    make_rope(Hl, Wl, 0, nImg, nImgPadded, nTxt + nTxtPad, cosT, sinT);
++    make_rope(Hl, Wl, 0, nImg, nImgPadded, nTxt, cosT, sinT);   // img axis0 = nTxt + 1 (matches main seq)
 +    sync_clean(blob);
 +    std::vector<int> bl = {32, 33}; std::vector<bool> ad = {true, true};
 +    run_blocks(bl, ad, img.data(), nImgPadded, t_emb, L, blob);
@@ -570,7 +569,7 @@ new file mode 100644
 +  std::vector<f32> seq((size_t)ntok * DIM, 0);
 +  memcpy(seq.data(), txt.data(), (size_t)(nTxt + nTxtPad) * DIM * 4);
 +  memcpy(seq.data() + (size_t)(nTxt + nTxtPad) * DIM, img.data(), (size_t)nImgPadded * DIM * 4);
-+  make_rope(Hl, Wl, nTxt, nImg, ntok, nTxtPad, cosT, sinT);   // full: txt (t+1,0,0) + img (ptxt+1,y+1,x+1)
++  make_rope(Hl, Wl, nTxt, nImg, ntok, 0, cosT, sinT);   // full: ALL txt incl pad get (t+1,0,0); img axis0 = nTxt+1
 +  dump_file("seq_in.bin", seq.data(), (size_t)ntok * DIM * 4);
 +  dump_file("t_emb.bin", t_emb, sizeof t_emb);
 +  dump_file("cos.bin", cosT, (size_t)(ntok / 32) * 2048 * 4);
