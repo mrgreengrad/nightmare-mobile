@@ -524,7 +524,7 @@ new file mode 100644
 +
 +  tt_x = now() - tp_mark; tp_mark = now();
 +  // blob: use the larger ntok (text and img each padded to their own multiple of 32)
-+  int nTxtPad = nTxt - nTxtReal;
++  int nTxtPad = 0;   // nTxt already includes the cap_pad_token tail
 +  int nImgPadded = nImg + ((nImg % SEQ_MULTI == 0) ? 0 : (SEQ_MULTI - nImg % SEQ_MULTI));
 +  int ntokMax = std::max(ntok, std::max(nTxt + nTxtPad, nImgPadded));
 +  Layout L = make_layout(ntokMax);
