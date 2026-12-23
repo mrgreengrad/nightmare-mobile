@@ -127,8 +127,10 @@ class ZImageDecoder(torch.nn.Module):
                 h = self._res(h, "decoder.up.%d.block.%d" % (i, j))
             up = "decoder.up.%d.upsample" % i
             if any(n.startswith(up + ".conv.") for n in self._names):
-                h = self._conv(h, up + ".conv")
+                # sd.cpp UpSampleBlock: nearest upscale FIRST, then 3x3 conv (conv at 2x resolution).
+                # Doing conv first and then repeating pixels loses the fine detail the CPU decoder produces.
                 h = F.interpolate(h, scale_factor=2, mode="nearest")
+                h = self._conv(h, up + ".conv")
         h = F.silu(self._gn(h, "decoder.norm_out"))
         return self._conv(h, "decoder.conv_out")
 
