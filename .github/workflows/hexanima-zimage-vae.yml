@@ -126,30 +126,15 @@ jobs:
           cp "${N}_int.dlc" "$N.dlc"
           echo "::endgroup::"
           echo "::group::context binary (dsp_arch v69, soc_model 0, vtcm 4, burst)"
-          cat > htp_config_$N.json <<EOF
-          {"graphs":[{"vtcm_mb":4,"graph_names":["$N"],"O":3.0}],"devices":[{"dsp_arch":"v69","soc_model":0,"cores":[{"perf_profile":"burst","rpc_control_latency":100}]}]}
-          EOF
-          cat > htp_backend_$N.json <<EOF
-          {"backend_extensions":{"shared_library_path":"libQnnHtpNetRunExtensions.so","config_file_path":"$PWD/htp_config_$N.json"}}
-          EOF
+          printf '{"graphs":[{"vtcm_mb":4,"graph_names":["%s"],"O":3.0}],"devices":[{"dsp_arch":"v69","soc_model":0,"cores":[{"perf_profile":"burst","rpc_control_latency":100}]}]}\n' "$N" > "htp_config_$N.json"
+          printf '{"backend_extensions":{"shared_library_path":"libQnnHtpNetRunExtensions.so","config_file_path":"%s/htp_config_%s.json"}}\n' "$PWD" "$N" > "htp_backend_$N.json"
           mkdir -p out
           qnn-context-binary-generator --dlc_path "$N.dlc" --model "$LIB/libQnnModelDlc.so" --backend "$LIB/libQnnHtp.so" \
             --output_dir out --binary_file "$N" --config_file "htp_backend_$N.json" --log_level warn
           cp "out/$N.bin" "$N.bin"
           ls -l "$N.bin"; sha256sum "$N.bin"
           qnn-context-binary-utility --context_binary "$N.bin" --json_file "$N.info.json" >/dev/null
-          python - "$N.info.json" <<'PY'
-import json, sys
-j = json.load(open(sys.argv[1]))
-def walk(o):
-    if isinstance(o, dict):
-        if "dimensions" in o and "name" in o:
-            print("tensor", o.get("name"), "dims", o.get("dimensions"), "type", o.get("dataType"))
-        for v in o.values(): walk(v)
-    elif isinstance(o, list):
-        for v in o: walk(v)
-walk(j)
-PY
+          python -c "import json,sys; j=json.load(open(sys.argv[1])); print(json.dumps(j)[:1200])" "$N.info.json"
           echo "::endgroup::"
 
       - uses: actions/upload-artifact@v4
