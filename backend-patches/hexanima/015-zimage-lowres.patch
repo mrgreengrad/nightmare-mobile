@@ -1,0 +1,150 @@
+diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
+index bf2c91a..c1aa673 100644
+--- a/moss/hexagon/mega/kern.h
++++ b/moss/hexagon/mega/kern.h
+@@ -1,4 +1,5 @@
+ #pragma once
++/* 015: Z-Image runner LOWRES is host-side only; no kernel-tree change. */
+ /* 013: Z-Image split-K epilogue (gemm_epi_t.addprev) is applied to zimage/hexagon/mega only. */
+ /* Z-Image kernel tree is generated from this MOSS tree (see backend-patches/hexanima/011):
+    cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
+diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
+index 3cd1212..f77bc71 100644
+--- a/zimage/zimagerun/zimagerun.cpp
++++ b/zimage/zimagerun/zimagerun.cpp
+@@ -52,12 +52,43 @@ static const int SEQ_MULTI = 32;
+ static const size_t BLK_PACK = 208531456;   // W_TOTAL from blk_meta.h
+ 
+ static int g_cputh = 4;   /* ZIMAGE_CPUTH: host worker threads for embedders (default 4) */
++static int g_lowres = 1;  /* 015: ZIMAGE_LOWRES (1=off, 2=half latent per side -> 4x fewer image tokens) */
++static float g_lowres_full_sigma = 10.0f;   /* 015: run full resolution when sigma < this (last ~2 of 8 steps) */
+ template <class F> static void par_for(int n, F f) {
+   int nt = n < g_cputh ? n : g_cputh; if (nt < 2) { for (int i = 0; i < n; i++) f(i); return; }
+   std::vector<std::thread> th;
+   for (int t = 0; t < nt; t++) th.emplace_back([&, t] { for (int i = t; i < n; i += nt) f(i); });
+   for (auto &x : th) x.join();
+ }
++/* 015: area-average downsample / bilinear upsample of [C][H][W] latent (or velocity) */
++static void downsample_lat(const f32 *src, f32 *dst, int C, int H, int W, int k) {
++  const int oh = H / k, ow = W / k, n = C * oh * ow;
++  par_for(n < 32 ? 1 : n, [&](int idx) {
++    if (idx >= n) return;
++    const int c = idx / (oh * ow), r = idx % (oh * ow), oy = r / ow, ox = r % ow;
++    f32 s = 0;
++    for (int dy = 0; dy < k; dy++) for (int dx = 0; dx < k; dx++)
++      s += src[(size_t)c * H * W + (size_t)(oy * k + dy) * W + (ox * k + dx)];
++    dst[(size_t)idx] = s / (k * k);
++  });
++}
++static void upsample_lat(const f32 *src, f32 *dst, int C, int H, int W, int k) {
++  const int oh = H / k, ow = W / k, n = C * H * W;
++  par_for(n < 32 ? 1 : n, [&](int idx) {
++    if (idx >= n) return;
++    const int c = idx / (H * W), r = idx % (H * W), y = r / W, x = r % W;
++    const f32 fy = (y + 0.5f) / k - 0.5f, fx = (x + 0.5f) / k - 0.5f;
++    const int y0 = (int)floorf(fy), x0 = (int)floorf(fx);
++    const f32 wy = fy - y0, wx = fx - x0;
++    auto get = [&](int yy, int xx) -> f32 {
++      if (yy < 0) yy = 0; if (yy >= oh) yy = oh - 1;
++      if (xx < 0) xx = 0; if (xx >= ow) xx = ow - 1;
++      return src[(size_t)c * oh * ow + (size_t)yy * ow + xx];
++    };
++    dst[(size_t)idx] = get(y0, x0) * (1 - wy) * (1 - wx) + get(y0 + 1, x0) * wy * (1 - wx)
++                     + get(y0, x0 + 1) * (1 - wy) * wx + get(y0 + 1, x0 + 1) * wy * wx;
++  });
++}
+ 
+ // ------------------------------------------------------------------ rpcmem buffers (from mossrun)
+ struct dma_buf_sync_ { unsigned long long flags; };
+@@ -450,6 +481,18 @@ static bool render_step(const std::string &root, int n, const std::string &packd
+   { double xr = 0; const f32 *xp = (const f32 *)xb.data();
+     for (size_t i = 0; i < xb.size() / 4; i++) xr += (double)xp[i] * xp[i];
+     fprintf(stderr, "ZIN sigma=%.4f x_rms=%.4f\n", sigma, sqrt(xr / (xb.size() / 4))); fflush(stderr); }
++  /* 015: LOWRES - run the DiT on an area-averaged latent (k x smaller per side, k^2 fewer
++     image tokens) for high-sigma steps, then bilinearly upsample the velocity back to full size. */
++  const bool use_low = g_lowres > 1 && sigma >= g_lowres_full_sigma
++                    && (H % g_lowres == 0) && (W % g_lowres == 0);
++  const int LH = use_low ? H / g_lowres : H, LW = use_low ? W / g_lowres : W;
++  std::vector<f32> xlow;
++  const f32 *lat = (const f32 *)xb.data();     /* [C][H][W] row-major, ggml order [W,H,C] */
++  if (use_low) {
++    xlow.resize((size_t)C * LH * LW);
++    downsample_lat(lat, xlow.data(), C, H, W, g_lowres);
++    lat = xlow.data();
++  }
+   int nTxtReal = cs.size() >= 2 ? cs[0] : (int)(cb.size() / (CAP_DIM * 4));
+   // Z-Image-Turbo (8-step DMD distilled) falls into a periodic color/band attractor when the
+   // caption is very short (<~64 Qwen3 tokens), reproducing even on CPU golden. Repeat the
+@@ -458,7 +501,7 @@ static bool render_step(const std::string &root, int n, const std::string &packd
+   // cap_pad_token, and give ALL padded text positions RoPE axis0 = t+1 (sd.cpp gen_z_image_ids).
+   int nTxtEff = nTxtReal < 96 ? 96 : nTxtReal;
+   int nTxt = nTxtEff + ((SEQ_MULTI - nTxtEff % SEQ_MULTI) % SEQ_MULTI);
+-  int Hl = H / PATCH, Wl = W / PATCH, nImg = Hl * Wl;
++  int Hl = LH / PATCH, Wl = LW / PATCH, nImg = Hl * Wl;
+   int N = nImg + nTxt, ntok = (N + SEQ_MULTI - 1) / SEQ_MULTI * SEQ_MULTI;
+ 
+   // t_embedder -> [256]
+@@ -498,7 +541,6 @@ static bool render_step(const std::string &root, int n, const std::string &packd
+   // x_embedder: img latent [C][H][W] patch 2x2 -> [nImg][64] -> [nImg][3840]
+   std::vector<f32> img((size_t)ntok * DIM, 0);   // padded to ntok (img at front, length nImg)
+   {
+-    const f32 *lat = (const f32 *)xb.data();     // [C][H][W] row-major, ggml order [W,H,C]
+     const auto &xw = g_glue.get("x_embedder.weight"), &xbias = g_glue.get("x_embedder.bias");
+     std::vector<f32> patch((size_t)nImg * 64);
+     par_for(nImg < 32 ? 1 : nImg, [&](int t) {
+@@ -508,7 +550,7 @@ static bool render_step(const std::string &root, int n, const std::string &packd
+       int k = 0;
+       for (int py = 0; py < 2; py++) for (int px = 0; px < 2; px++) for (int c = 0; c < C; c++) {
+         int y = iy * 2 + py, x = ix * 2 + px;
+-        p[k++] = lat[(size_t)c * H * W + (size_t)y * W + x];
++        p[k++] = lat[(size_t)c * LH * LW + (size_t)y * LW + x];
+       }
+     });
+     par_for(nImg < 32 ? 1 : nImg, [&](int t) {
+@@ -582,7 +624,7 @@ static bool render_step(const std::string &root, int n, const std::string &packd
+ 
+   tt_main = now() - tp_mark; tp_mark = now();
+   // final layer: on img part of seq [nTxtPad+nTxt .. +nImg]
+-  std::vector<f32> v((size_t)C * H * W, 0);
++  std::vector<f32> v((size_t)C * LH * LW, 0);
+   {
+     const f32 *imgseq = seq.data() + (size_t)(nTxt + nTxtPad) * DIM;
+     dump_file("final_input.bin", imgseq, (size_t)nImg * DIM * 4);   // after all 30 main blocks
+@@ -612,7 +654,7 @@ static bool render_step(const std::string &root, int n, const std::string &packd
+         // Sign-flip experiment (commit 3f2eb19) still gave pure noise, so the
+         // -1 is NOT the cause -- restored.
+         // Sign flip test proved x still explodes -> -1 is correct (matches z_image.hpp forward).
+-        v[(size_t)ch * H * W + (size_t)y * W + x] = out64[k++] * -1.0f;
++        v[(size_t)ch * LH * LW + (size_t)y * LW + x] = out64[k++] * -1.0f;
+       }
+     });
+   }
+@@ -620,9 +662,16 @@ static bool render_step(const std::string &root, int n, const std::string &packd
+   tt_fin = now() - tp_mark;
+   if (g_prof) { fprintf(stderr, "ZPROF ntok=%d t_emb=%.2fs cap_emb=%.2fs x_emb=%.2fs refiners=%.2fs main30=%.2fs final=%.2fs total=%.2fs\n", ntok, tt_emb, tt_cap, tt_x, tt_ref, tt_main, tt_fin, tt_emb + tt_cap + tt_x + tt_ref + tt_main + tt_fin); fflush(stderr); }
+   { double vr = 0; for (size_t i = 0; i < v.size(); i++) vr += (double)v[i] * v[i];
+-    fprintf(stderr, "ZSTEP sigma=%.4f ntok=%d v_rms=%.4f\n", sigma, ntok, sqrt(vr / v.size())); fflush(stderr); }
+-  writefile(root + "/v.bin", v.data(), v.size() * 4);
+-  dump_file("v_calc.bin", v.data(), v.size() * 4);   // same-step velocity for CPU golden cross-check
++    fprintf(stderr, "ZSTEP sigma=%.4f ntok=%d low=%d v_rms=%.4f\n", sigma, ntok, use_low ? 1 : 0, sqrt(vr / v.size())); fflush(stderr); }
++  if (use_low) {
++    std::vector<f32> vup((size_t)C * H * W);
++    upsample_lat(v.data(), vup.data(), C, H, W, g_lowres);
++    writefile(root + "/v.bin", vup.data(), vup.size() * 4);
++    dump_file("v_calc.bin", vup.data(), vup.size() * 4);
++  } else {
++    writefile(root + "/v.bin", v.data(), v.size() * 4);
++    dump_file("v_calc.bin", v.data(), v.size() * 4);   // same-step velocity for CPU golden cross-check
++  }
+   FILE *d = fopen((root + "/done").c_str(), "w"); if (d) fclose(d);
+   return true;
+ }
+@@ -637,6 +686,8 @@ int main(int argc, char **argv) {
+   { const char *v; if ((v = getenv("ZIMAGE_NW"))) { g_nw = atoi(v); if (g_nw < 1) g_nw = 1; if (g_nw > 5) g_nw = 5; } }
+   { const char *v; if ((v = getenv("ZIMAGE_CPUTH"))) { g_cputh = atoi(v); if (g_cputh < 1) g_cputh = 1; if (g_cputh > 8) g_cputh = 8; } }
+   { const char *v; g_prof = (v = getenv("ZIMAGE_PROF")) && atoi(v) > 0; }
++  { const char *v; if ((v = getenv("ZIMAGE_LOWRES"))) { g_lowres = atoi(v); if (g_lowres < 1) g_lowres = 1; if (g_lowres > 4) g_lowres = 4; } }
++  { const char *v; if ((v = getenv("ZIMAGE_LOWRES_FULL_SIGMA"))) g_lowres_full_sigma = atof(v); }
+   rpcmem_init();
+   struct remote_rpc_control_unsigned_module ud = {CDSP_DOMAIN_ID, 1};
+   remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &ud, sizeof ud);
