@@ -1,0 +1,298 @@
+diff --git a/src/model/vae/auto_encoder_kl.hpp b/src/model/vae/auto_encoder_kl.hpp
+index 390cc48..0ec25f1 100644
+--- a/src/model/vae/auto_encoder_kl.hpp
++++ b/src/model/vae/auto_encoder_kl.hpp
+@@ -4,6 +4,7 @@
+ #include <cinttypes>
+ #include "core/ggml_tensor_utils.h"
+ #include "model/vae/vae.hpp"
++#include "model/vae/zimage_npu_vae.hpp"
+ 
+ /*================================================== AutoEncoderKL ===================================================*/
+ 
+@@ -779,6 +780,22 @@ struct AutoEncoderKL : public VAE {
+         return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), z.dim());
+     }
+ 
++    // nightmare 125: decode on the NPU when the app configured Z-Image's QNN decoder (zimage_npu_vae.hpp);
++    // any failure returns false and falls through to the ggml graph (CPU) as before.
++    sd::Tensor<float> decode(int n_threads,
++                             const sd::Tensor<float>& x,
++                             sd_tiling_params_t tiling_params,
++                             bool decode_video = false,
++                             bool circular_x   = false,
++                             bool circular_y   = false,
++                             bool silent       = false) override {
++        sd::Tensor<float> npu;
++        if (!decode_video && !silent && ZImageNpuVae::try_decode(x, npu)) {
++            return npu;
++        }
++        return VAE::decode(n_threads, x, tiling_params, decode_video, circular_x, circular_y, silent);
++    }
++
+     sd::Tensor<float> gaussian_latent_sample(const sd::Tensor<float>& moments, std::shared_ptr<RNG> rng) {
+         // ldm.modules.distributions.distributions.DiagonalGaussianDistribution.sample
+         auto chunks               = sd::ops::chunk(moments, 2, 2);
+diff --git a/src/model/vae/zimage_npu_vae.hpp b/src/model/vae/zimage_npu_vae.hpp
+new file mode 100644
+index 0000000..810df99
+--- /dev/null
++++ b/src/model/vae/zimage_npu_vae.hpp
+@@ -0,0 +1,257 @@
++#ifndef __SD_MODEL_VAE_ZIMAGE_NPU_VAE_HPP__
++#define __SD_MODEL_VAE_ZIMAGE_NPU_VAE_HPP__
++
++// Nightmare (backend-patches/dit/125): Z-Image's FLUX.1-style decoder (16-channel AutoencoderKL) on the NPU through a
++// QNN context and the tiled runner vaetile16 (engines/hexanima/vaetile16.cpp; same protocol as MOSS's vaetile, 16
++// latent channels and tile [16,64,64] -> 512x512 px). Inert unless NM_ZIMAGE_VAETILE, NM_ZIMAGE_VAE_CTX and
++// NM_ZIMAGE_QNN_DIR are all set; any failure logs why and returns false, and the caller decodes on the CPU as before
++// (after a failure the NPU decoder stays off for this process).
++// Environment:
++//   NM_ZIMAGE_VAETILE  libvaetile16.so (run through NM_ZIMAGE_LINKER; Android forbids exec() from app data)
++//   NM_ZIMAGE_VAE_CTX  the context binary (zimage_vae_512.bin: z [1,16,64,64] -> img [1,3,512,512], w8a8 on v69)
++//   NM_ZIMAGE_QNN_DIR  dir with libQnnHtp.so, libQnnSystem.so and this chip's stub and skel
++//   NM_ZIMAGE_WORK     scratch dir (zimage_vae_in/out.bin, vaetile16.log)
++//   NM_ZIMAGE_LINKER / NM_ZIMAGE_LD / NM_ZIMAGE_ADSP   like the other HexAnima runners
++//   NM_ZIMAGE_VAE_TIMEOUT   seconds one decode may take (default 300; a DSP restart hangs calls, so the watchdog kills)
++
++#include <fcntl.h>
++#include <poll.h>
++#include <signal.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cerrno>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <vector>
++
++extern char** environ;
++
++namespace ZImageNpuVae {
++
++    constexpr int CH = 16;  // the Z-Image decoder's latent channels (vaetile16 expects the same)
++
++    inline const char* env(const char* k) {
++        const char* v = getenv(k);
++        return v && *v ? v : nullptr;
++    }
++
++    inline bool configured() { return env("NM_ZIMAGE_VAETILE") && env("NM_ZIMAGE_VAE_CTX") && env("NM_ZIMAGE_QNN_DIR"); }
++
++    struct Child {
++        pid_t pid = -1;
++        int to = -1, from = -1;
++        std::string pending, log;
++        bool failed = false;  // once true, the CPU decodes for the rest of this process
++    };
++    inline Child& child() {
++        static Child c;
++        return c;
++    }
++    inline std::mutex& lock() {
++        static std::mutex m;
++        return m;
++    }
++
++    inline void kill_child() {
++        Child& c = child();
++        if (c.pid > 0) {
++            if (c.to >= 0) {
++                const char q[] = "quit\n";
++                (void)!write(c.to, q, sizeof q - 1);
++            }
++            for (int i = 0; i < 20 && c.pid > 0; i++) {
++                if (waitpid(c.pid, nullptr, WNOHANG) == c.pid) c.pid = -1;
++                else usleep(50000);
++            }
++            if (c.pid > 0) {
++                kill(c.pid, SIGKILL);
++                waitpid(c.pid, nullptr, 0);
++            }
++        }
++        if (c.to >= 0) close(c.to);
++        if (c.from >= 0) close(c.from);
++        c.pid = -1;
++        c.to = c.from = -1;
++        c.pending.clear();
++    }
++
++    inline std::string read_line(int timeout_ms) {
++        Child& c = child();
++        auto t0  = std::chrono::steady_clock::now();
++        for (;;) {
++            size_t nl = c.pending.find('\n');
++            if (nl != std::string::npos) {
++                std::string line = c.pending.substr(0, nl);
++                c.pending.erase(0, nl + 1);
++                return line;
++            }
++            auto el = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
++            if (el >= timeout_ms) return "";
++            pollfd p = {c.from, POLLIN, 0};
++            int r    = poll(&p, 1, (int)std::min<int64_t>(1000, timeout_ms - el));
++            if (r < 0 && errno == EINTR) continue;
++            if (r == 0) continue;
++            char buf[256];
++            ssize_t n = read(c.from, buf, sizeof buf);
++            if (n <= 0) return "";
++            c.pending.append(buf, (size_t)n);
++        }
++    }
++
++    inline bool start(std::string& why) {
++        Child& c = child();
++        if (c.pid > 0 && waitpid(c.pid, nullptr, WNOHANG) == 0) return true;
++        kill_child();
++        const std::string qnn = env("NM_ZIMAGE_QNN_DIR");
++        const char* work      = env("NM_ZIMAGE_WORK");
++        const std::string wd  = work ? work : "/data/local/tmp";
++        mkdir(wd.c_str(), 0700);
++        c.log = wd + "/vaetile16.log";
++        std::vector<std::string> envs;
++        for (char** e = environ; e && *e; e++) {
++            if (!strncmp(*e, "LD_LIBRARY_PATH=", 16) || !strncmp(*e, "ADSP_LIBRARY_PATH=", 18)) continue;
++            envs.push_back(*e);
++        }
++        const char* ld   = env("NM_ZIMAGE_LD");
++        const char* adsp = env("NM_ZIMAGE_ADSP");
++        envs.push_back("LD_LIBRARY_PATH=" + qnn + (ld ? std::string(":") + ld : ""));
++        envs.push_back("ADSP_LIBRARY_PATH=" + qnn + (adsp ? std::string(";") + adsp : ""));
++        std::vector<char*> envp;
++        for (auto& e : envs) envp.push_back(const_cast<char*>(e.c_str()));
++        envp.push_back(nullptr);
++        const std::string htp = qnn + "/libQnnHtp.so", sys = qnn + "/libQnnSystem.so";
++        const char* lk  = env("NM_ZIMAGE_LINKER");
++        const char* exe = env("NM_ZIMAGE_VAETILE");
++        const char* ctx = env("NM_ZIMAGE_VAE_CTX");
++        std::vector<const char*> argv;
++        if (lk) argv = {lk, exe, htp.c_str(), sys.c_str(), ctx, nullptr};
++        else argv = {exe, htp.c_str(), sys.c_str(), ctx, nullptr};
++        int pin[2], pout[2];
++        if (pipe(pin)) { why = "pipe"; return false; }
++        if (pipe(pout)) { close(pin[0]); close(pin[1]); why = "pipe"; return false; }
++        pid_t pid = fork();
++        if (pid == 0) {
++            dup2(pin[0], 0);
++            dup2(pout[1], 1);
++            int lf = open(c.log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
++            if (lf >= 0) dup2(lf, 2);
++            for (int fd = 3; fd < 1024; fd++) close(fd);
++            if (chdir(wd.c_str()) != 0) _exit(126);
++            execve(argv[0], const_cast<char* const*>(argv.data()), envp.data());
++            _exit(127);
++        }
++        close(pin[0]);
++        close(pout[1]);
++        if (pid < 0) {
++            close(pin[1]);
++            close(pout[0]);
++            why = "fork";
++            return false;
++        }
++        c.pid  = pid;
++        c.to   = pin[1];
++        c.from = pout[0];
++        signal(SIGPIPE, SIG_IGN);
++        int64_t t0       = ggml_time_ms();
++        std::string line = read_line(120000);
++        if (line.rfind("ready", 0) != 0) {
++            why = "vaetile16 did not start (" + line + "); its log: " + c.log;
++            kill_child();
++            return false;
++        }
++        LOG_INFO("zimage npu vae: vaetile16 ready in %.1fs (%s)", (ggml_time_ms() - t0) / 1000.0, ctx);
++        return true;
++    }
++
++    inline bool write_file(const std::string& p, const float* d, size_t n) {
++        FILE* f = fopen(p.c_str(), "wb");
++        if (!f) return false;
++        bool ok = fwrite(d, 4, n, f) == n;
++        return fclose(f) == 0 && ok;
++    }
++    inline bool read_file(const std::string& p, std::vector<float>& v, size_t n) {
++        v.assign(n, 0.f);
++        FILE* f = fopen(p.c_str(), "rb");
++        if (!f) return false;
++        bool ok = fread(v.data(), 4, n, f) == n;
++        fclose(f);
++        return ok;
++    }
++
++    inline bool flat(const std::vector<float>& v) {
++        if (v.empty()) return true;
++        auto mm = std::minmax_element(v.begin(), v.end());
++        return !(*mm.second - *mm.first > 1e-3f);
++    }
++
++    // z = [16][Hl][Wl] (W fastest), as decode() receives it -> rgb [3][8Hl][8Wl] (C,H,W layout, [-1,1]).
++    inline bool decode(const float* z, int Wl, int Hl, std::vector<float>& rgb, std::string& why) {
++        Child& c             = child();
++        const char* work     = env("NM_ZIMAGE_WORK");
++        const std::string wd = work ? work : "/data/local/tmp";
++        const std::string fi = wd + "/zimage_vae_in.bin", fo = wd + "/zimage_vae_out.bin";
++        unlink(fo.c_str());
++        if (!write_file(fi, z, (size_t)CH * Hl * Wl)) { why = "cannot write " + fi; return false; }
++        const int W = Wl * 8, H = Hl * 8;
++        std::string cmd = "run " + fi + " " + std::to_string(W) + " " + std::to_string(H) + " " + fo + "\n";
++        if (write(c.to, cmd.c_str(), cmd.size()) != (ssize_t)cmd.size()) { why = "vaetile16 is gone"; return false; }
++        const char* t = env("NM_ZIMAGE_VAE_TIMEOUT");
++        std::string r = read_line((t ? std::max(5, atoi(t)) : 300) * 1000);
++        if (r.rfind("done", 0) != 0) {
++            why = r.empty() ? "vaetile16 went silent or died" : "vaetile16: " + r;
++            return false;
++        }
++        if (!read_file(fo, rgb, (size_t)3 * H * W)) { why = "its output " + fo + " is short"; return false; }
++        if (flat(rgb)) { why = "the context returned a flat image (" + r + ")"; return false; }
++        LOG_INFO("zimage npu vae: %dx%d px decoded (%s)", W, H, r.c_str());
++        return true;
++    }
++
++    // The AutoEncoderKL::decode entry: true and [out] filled when the NPU decoded [z]; false = decode on the CPU.
++    inline bool try_decode(const sd::Tensor<float>& z, sd::Tensor<float>& out) {
++        if (!configured()) return false;
++        std::lock_guard<std::mutex> g(lock());
++        Child& c = child();
++        if (c.failed) return false;
++        const auto& s = z.shape();
++        // a still image's latent {W, H, 16[, 1...]} (channels third, every later dim 1); anything else stays on the CPU
++        bool still = s.size() >= 3 && s[2] == CH;
++        for (size_t i = 3; i < s.size(); i++) still = still && s[i] == 1;
++        if (!still) {
++            std::string d;
++            for (auto v : s) d += std::to_string((long long)v) + " ";
++            LOG_INFO("zimage npu vae: latent shape [ %s] is not a still 16-channel latent, the CPU decodes", d.c_str());
++            return false;
++        }
++        const int Wl = (int)s[0], Hl = (int)s[1];
++        int64_t t0 = ggml_time_ms();
++        std::string why;
++        std::vector<float> rgb;
++        if (!start(why) || !decode(z.data(), Wl, Hl, rgb, why)) {
++            LOG_WARN("zimage npu vae: failed (%s); the CPU decodes, and keeps decoding for this session", why.c_str());
++            c.failed = true;
++            kill_child();
++            return false;
++        }
++        auto shp = s;
++        shp[0] *= 8;
++        shp[1] *= 8;
++        shp[2] = 3;
++        out = sd::Tensor<float>(shp);
++        memcpy(out.data(), rgb.data(), rgb.size() * 4);
++        LOG_INFO("zimage npu vae: decoded %dx%d on the NPU in %.2fs", Wl * 8, Hl * 8, (ggml_time_ms() - t0) / 1000.0);
++        return true;
++    }
++
++}  // namespace ZImageNpuVae
++
++#endif  // __SD_MODEL_VAE_ZIMAGE_NPU_VAE_HPP__
