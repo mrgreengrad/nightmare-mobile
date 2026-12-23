@@ -7,7 +7,7 @@ diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
  /* Z-Image kernel tree is generated from this MOSS tree (see backend-patches/hexanima/011):
     cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
 diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
-index 3cd1212..f77bc71 100644
+index 3cd1212..7ebe1f7 100644
 --- a/zimage/zimagerun/zimagerun.cpp
 +++ b/zimage/zimagerun/zimagerun.cpp
 @@ -52,12 +52,43 @@ static const int SEQ_MULTI = 32;
@@ -117,7 +117,7 @@ index 3cd1212..f77bc71 100644
        }
      });
    }
-@@ -620,9 +662,16 @@ static bool render_step(const std::string &root, int n, const std::string &packd
+@@ -620,9 +662,23 @@ static bool render_step(const std::string &root, int n, const std::string &packd
    tt_fin = now() - tp_mark;
    if (g_prof) { fprintf(stderr, "ZPROF ntok=%d t_emb=%.2fs cap_emb=%.2fs x_emb=%.2fs refiners=%.2fs main30=%.2fs final=%.2fs total=%.2fs\n", ntok, tt_emb, tt_cap, tt_x, tt_ref, tt_main, tt_fin, tt_emb + tt_cap + tt_x + tt_ref + tt_main + tt_fin); fflush(stderr); }
    { double vr = 0; for (size_t i = 0; i < v.size(); i++) vr += (double)v[i] * v[i];
@@ -126,8 +126,15 @@ index 3cd1212..f77bc71 100644
 -  dump_file("v_calc.bin", v.data(), v.size() * 4);   // same-step velocity for CPU golden cross-check
 +    fprintf(stderr, "ZSTEP sigma=%.4f ntok=%d low=%d v_rms=%.4f\n", sigma, ntok, use_low ? 1 : 0, sqrt(vr / v.size())); fflush(stderr); }
 +  if (use_low) {
-+    std::vector<f32> vup((size_t)C * H * W);
-+    upsample_lat(v.data(), vup.data(), C, H, W, g_lowres);
++    /* Anima NM_LOWRES style: reconstruct x0 on the low-res grid (x0 = x - t*v with
++       t = sigma/1000), upsample x0 to full size, then derive the full-size velocity
++       (x - x0_up)/t so the sampler actively removes full-resolution high-frequency noise. */
++    const f32 t = sigma / 1000.0f, inv = 1.0f / (t > 1e-4f ? t : 1e-4f);
++    std::vector<f32> x0low((size_t)C * LH * LW), x0up((size_t)C * H * W), vup((size_t)C * H * W);
++    for (size_t i = 0; i < x0low.size(); i++) x0low[i] = xlow[i] - t * v[i];
++    upsample_lat(x0low.data(), x0up.data(), C, H, W, g_lowres);
++    const f32 *xf = (const f32 *)xb.data();
++    for (size_t i = 0; i < vup.size(); i++) vup[i] = (xf[i] - x0up[i]) * inv;
 +    writefile(root + "/v.bin", vup.data(), vup.size() * 4);
 +    dump_file("v_calc.bin", vup.data(), vup.size() * 4);
 +  } else {
@@ -137,7 +144,7 @@ index 3cd1212..f77bc71 100644
    FILE *d = fopen((root + "/done").c_str(), "w"); if (d) fclose(d);
    return true;
  }
-@@ -637,6 +686,8 @@ int main(int argc, char **argv) {
+@@ -637,6 +693,8 @@ int main(int argc, char **argv) {
    { const char *v; if ((v = getenv("ZIMAGE_NW"))) { g_nw = atoi(v); if (g_nw < 1) g_nw = 1; if (g_nw > 5) g_nw = 5; } }
    { const char *v; if ((v = getenv("ZIMAGE_CPUTH"))) { g_cputh = atoi(v); if (g_cputh < 1) g_cputh = 1; if (g_cputh > 8) g_cputh = 8; } }
    { const char *v; g_prof = (v = getenv("ZIMAGE_PROF")) && atoi(v) > 0; }
