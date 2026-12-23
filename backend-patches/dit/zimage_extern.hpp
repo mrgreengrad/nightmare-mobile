@@ -19,12 +19,13 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <signal.h>
 #include <string>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
-#include "core/ggml_ext_endian.h"
 #include "core/util.h"
 
 extern char** environ;
@@ -111,8 +112,23 @@ static bool spawn(Req& r) {
     return true;
 }
 
-static bool ensure_runner() {
+// Anima/MOSS dit/109: the v69 DSP/HMX state is per-process and leaks across images when the
+// child runner is reused -- the 2nd image of the same backend process came out deterministic
+// QR noise (identical v_rms 18.6->53.7). Kill the child at the start of every new image so
+// mega_open / HMX pool / VTCM tables start clean (~0.3s, negligible vs ~76s render).
+static void stop_runner() {
     std::lock_guard<std::mutex> lk(S.mu);
+    if (S.pid > 0) {
+        kill(S.pid, SIGKILL);
+        waitpid(S.pid, nullptr, 0);
+        S.pid = -1;
+    }
+    if (S.to) { fclose(S.to); S.to = nullptr; }
+    if (S.from) { fclose(S.from); S.from = nullptr; }
+    S_live = false;
+}
+
+static bool ensure_runner() {    std::lock_guard<std::mutex> lk(S.mu);
     if (S_live && S.pid > 0 && kill(S.pid, 0) == 0) return true;
     S_live = false;
     if (!spawn(S)) return false;
@@ -126,8 +142,10 @@ static bool ensure_runner() {
 static bool call_dit(const sd::Tensor<float>& x, const sd::Tensor<float>& timesteps,
                      const sd::Tensor<float>& context, sd::Tensor<float>& out) {
     if (!ensure_runner()) return false;
-    const int W = (int)x.ne[0], H = (int)x.ne[1], C = (int)x.ne[2];
-    const int T = context.ne[1] > 0 ? (int)context.ne[1] : (int)context.ne[0];
+    const auto& xs = x.shape();
+    const auto& cs = context.shape();
+    const int W = (int)xs[0], H = (int)(xs.size() > 1 ? xs[1] : 1), C = (int)(xs.size() > 2 ? xs[2] : 1);
+    const int T = (int)(cs.size() > 1 ? cs[1] : cs[0]);
     const std::string d = S.dir;
     if (!writef(d + "/x.bin", x.data(), (size_t)x.numel() * 4) ||
         !write_shape(d + "/x.shape", {W, H, C}) ||
@@ -149,7 +167,10 @@ static bool call_dit(const sd::Tensor<float>& x, const sd::Tensor<float>& timest
     if (!f) { LOG_ERROR("zimage extern: no velocity"); return false; }
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
     if (n != (long)C * H * W * 4) { fclose(f); LOG_ERROR("zimage extern: short velocity %ld", n); return false; }
-    out = sd::Tensor<float>({C, H, W});
+    // ⚠ Match x's EXACT shape (Z-Image latent is [W,H,C,1], 4-D ggml order). The runner writes
+    // velocity C-first [C][H][W] (same layout as AnimaExtern's v), which is contiguous and
+    // identical to x's element order — just give it x's shape, like dit/109 does.
+    out = sd::Tensor<float>(xs);
     size_t got = fread(out.data(), 4, (size_t)C * H * W, f); fclose(f);
     unlink((d + "/done").c_str()); unlink((d + "/ready").c_str());
     return got == (size_t)C * H * W;
@@ -159,6 +180,8 @@ static bool call_dit(const sd::Tensor<float>& x, const sd::Tensor<float>& timest
 inline sd::Tensor<float> compute(const sd::Tensor<float>& x,
                                  const sd::Tensor<float>& timesteps,
                                  const sd::Tensor<float>& context) {
+    // First DiT step of a new image has sigma=0 (or 1000-sigma=1000); intermediate steps are 52..997.
+    if (timesteps.numel() > 0 && (timesteps.data()[0] < 1.f || timesteps.data()[0] > 999.f)) stop_runner();
     sd::Tensor<float> out;
     if (!call_dit(x, timesteps, context, out)) {
         LOG_ERROR("zimage extern: DiT call failed; killing runner for a clean retry next picture");

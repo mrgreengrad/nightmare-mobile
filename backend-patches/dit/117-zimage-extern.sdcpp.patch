@@ -2,7 +2,7 @@ diff --git a/src/model/diffusion/zimage_extern.hpp b/src/model/diffusion/zimage_
 new file mode 100644
 --- /dev/null
 +++ b/src/model/diffusion/zimage_extern.hpp
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,194 @@
 +// Nightmare dit/117 — Z-Image-Turbo DiT on HexAnima's v69 HMX kernels.
 +// Mirrors dit/109 (AnimaExtern) but for ZImageRunner: sd.cpp keeps the Qwen3-4B
 +// text encoder and the flow-Euler sampler; only the DiT forward goes to the
@@ -117,8 +117,23 @@ new file mode 100644
 +    return true;
 +}
 +
-+static bool ensure_runner() {
++// Anima/MOSS dit/109: the v69 DSP/HMX state is per-process and leaks across images when the
++// child runner is reused -- the 2nd image of the same backend process came out deterministic
++// QR noise (identical v_rms 18.6->53.7). Kill the child at the start of every new image so
++// mega_open / HMX pool / VTCM tables start clean (~0.3s, negligible vs ~76s render).
++static void stop_runner() {
 +    std::lock_guard<std::mutex> lk(S.mu);
++    if (S.pid > 0) {
++        kill(S.pid, SIGKILL);
++        waitpid(S.pid, nullptr, 0);
++        S.pid = -1;
++    }
++    if (S.to) { fclose(S.to); S.to = nullptr; }
++    if (S.from) { fclose(S.from); S.from = nullptr; }
++    S_live = false;
++}
++
++static bool ensure_runner() {    std::lock_guard<std::mutex> lk(S.mu);
 +    if (S_live && S.pid > 0 && kill(S.pid, 0) == 0) return true;
 +    S_live = false;
 +    if (!spawn(S)) return false;
@@ -170,6 +185,8 @@ new file mode 100644
 +inline sd::Tensor<float> compute(const sd::Tensor<float>& x,
 +                                 const sd::Tensor<float>& timesteps,
 +                                 const sd::Tensor<float>& context) {
++    // First DiT step of a new image has sigma=0 (or 1000-sigma=1000); intermediate steps are 52..997.
++    if (timesteps.numel() > 0 && (timesteps.data()[0] < 1.f || timesteps.data()[0] > 999.f)) stop_runner();
 +    sd::Tensor<float> out;
 +    if (!call_dit(x, timesteps, context, out)) {
 +        LOG_ERROR("zimage extern: DiT call failed; killing runner for a clean retry next picture");
@@ -183,18 +200,15 @@ new file mode 100644
 diff --git a/src/model/diffusion/z_image.hpp b/src/model/diffusion/z_image.hpp
 --- a/src/model/diffusion/z_image.hpp
 +++ b/src/model/diffusion/z_image.hpp
-@@ -12,6 +12,10 @@
+@@ -12,6 +12,7 @@
  #include "model/common/ggml_block.hpp"
  #include "model/diffusion/flux.hpp"
  #include "model/diffusion/mmdit.hpp"
 +#include "model/diffusion/zimage_extern.hpp"
-+#include <cstdio>
-+#include <cstdlib>
-+#include <string>
  #include "model/diffusion/model.hpp"
  #include "model_loader.h"
  
-@@ -690,10 +693,23 @@ namespace ZImage {
+@@ -675,4 +676,8 @@ namespace ZImage {
              GGML_ASSERT(diffusion_params.x != nullptr);
              GGML_ASSERT(diffusion_params.timesteps != nullptr);
 +            if (ZImageExtern::enabled()) {  // Nightmare dit/117: DiT on HexAnima v69 HMX kernels
@@ -202,29 +216,7 @@ diff --git a/src/model/diffusion/z_image.hpp b/src/model/diffusion/z_image.hpp
 +                                             tensor_or_empty(diffusion_params.context));
 +            }
              static const std::vector<sd::Tensor<float>> empty_ref_latents;
--            return compute(n_threads,
--                           *diffusion_params.x,
--                           *diffusion_params.timesteps,
--                           tensor_or_empty(diffusion_params.context),
--                           diffusion_params.ref_latents && diffusion_params.ref_image_params.pass_to_dit ? *diffusion_params.ref_latents : empty_ref_latents,
--                           diffusion_params.ref_image_params.ref_index_mode);
-+            auto out = compute(n_threads,
-+                               *diffusion_params.x,
-+                               *diffusion_params.timesteps,
-+                               tensor_or_empty(diffusion_params.context),
-+                               diffusion_params.ref_latents && diffusion_params.ref_image_params.pass_to_dit ? *diffusion_params.ref_latents : empty_ref_latents,
-+                               diffusion_params.ref_image_params.ref_index_mode);
-+            if (const char* dir = getenv("ZIMAGE_CPU_DUMP")) {
-+                std::string base = std::string(dir);
-+                auto dump = [&](const char* n, const sd::Tensor<float>& t) { FILE* f = fopen((base + "/" + n).c_str(), "wb"); if (f) { fwrite(t.data(), 4, t.numel(), f); fclose(f); } };
-+                dump("x_cpu.bin", *diffusion_params.x);
-+                dump("t_cpu.bin", *diffusion_params.timesteps);
-+                dump("ctx_cpu.bin", tensor_or_empty(diffusion_params.context));
-+                dump("v_cpu.bin", out);
-+            }
-+            return out;
-         }
- 
+             return compute(n_threads,
 diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
 --- a/src/pipeline/diffusion_engine.cpp
 +++ b/src/pipeline/diffusion_engine.cpp
