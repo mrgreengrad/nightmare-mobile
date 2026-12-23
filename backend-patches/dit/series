@@ -114,3 +114,4 @@ backend-patches/dit/123-anima-embedder-mulmat-cpu.ggml.patch
 backend-patches/dit/124-anima-embedder-weights-cpu.sdcpp.patch
 backend-patches/dit/117-zimage-extern.sdcpp.patch
 backend-patches/dit/125-zimage-npu-vae.sdcpp.patch
+backend-patches/dit/126-zimage-te-pad512.sdcpp.patch
