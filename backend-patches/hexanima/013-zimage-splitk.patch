@@ -1,0 +1,88 @@
+diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
+index a7b056d..6a8c5c3 100644
+--- a/zimage/hexagon/mega/blk.c
++++ b/zimage/hexagon/mega/blk.c
+@@ -394,15 +394,29 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
+   pool_run(p_ln, &P); TICK();
+   const int nolora = meta[M_MODE] == 1;                    /* Z-Image has no LoRA */
+   if (!nolora) gemm_run(h16, ntok, DIM, WB(W_AQKV), 384, Lq, vt); TICK();
++  /* 013: split-K x2 on Q/K/V/O (kb 124 -> 62, RGmax 9 -> 21 on 4 MB VTCM).
++     First half writes a plain fp16 partial to O; second half merges it (addprev) before the
++     original epilogue (RMSNorm+RoPE on Q/K). The 4 LoRA-tile tail rides in the second half. */
++  const int kh = (DIM + 128) / 64, ldwz = NCB + 4;
++  const gemm_geo_t z0 = {NCB, ldwz, 0, 0, 0, 0};
+   { gemm_epi_t e; memset(&e, 0, sizeof e); e.mode = 3; e.rope = 1; e.gain = gain; e.cosT = cosT; e.sinT = sinT;
+     e.qscale = 0.08838834764831845f;   /* 1/sqrt(128) on Q: restores attention score scaling */
+-    gemm_run_geo(h16, ntok, DIM + 128, WB(W_Q), DIM, q16, vt, &e, &gq);
+-    e.gain = gain + 128; e.qscale = 1.0f; gemm_run_geo(h16, ntok, DIM + 128, WB(W_K), DIM, k16, vt, &e, &gk);
+-    gemm_run_geo(h16, ntok, DIM + 128, WB(W_V), DIM, v16, vt, 0, &gv); } TICK();
++    const gemm_geo_t k1 = {NCB, ldwz, kh, Lq, 12, 4};
++    gemm_run_geo(h16, ntok, kh * 32, WB(W_Q), DIM, q16, vt, 0, &z0);
++    e.addprev = 1; gemm_run_geo(h16, ntok, kh * 32, WB(W_Q), DIM, q16, vt, &e, &k1);
++    e.addprev = 0; e.gain = gain + 128; e.qscale = 1.0f;
++    gemm_run_geo(h16, ntok, kh * 32, WB(W_K), DIM, k16, vt, 0, &z0);
++    e.addprev = 1; gemm_run_geo(h16, ntok, kh * 32, WB(W_K), DIM, k16, vt, &e, &k1);
++    const gemm_geo_t v1 = {NCB, ldwz, kh, Lq + 8 * T16, 12, 4};
++    gemm_epi_t ev; memset(&ev, 0, sizeof ev); ev.addprev = 1;
++    gemm_run_geo(h16, ntok, kh * 32, WB(W_V), DIM, v16, vt, 0, &z0);
++    gemm_run_geo(h16, ntok, kh * 32, WB(W_V), DIM, v16, vt, &ev, &v1); } TICK();
+   attn_run(q16, k16, v16, o16, ns, ntok, meta[M_NVALID], vt); TICK();
+   { if (!nolora) gemm_run(o16, ntok, DIM, WB(W_AO), 128, Lo, vt);
+-    const gemm_geo_t go = {NCB, NCB + 4, 0, Lo, 4, 4};
+-    gemm_run_geo(o16, ntok, DIM + 128, WB(W_O), DIM, t16, vt, 0, &go); } TICK();
++    const gemm_geo_t o1 = {NCB, ldwz, kh, Lo, 4, 4};
++    gemm_epi_t eo; memset(&eo, 0, sizeof eo); eo.addprev = 1;
++    gemm_run_geo(o16, ntok, kh * 32, WB(W_O), DIM, t16, vt, 0, &z0);
++    gemm_run_geo(o16, ntok, kh * 32, WB(W_O), DIM, t16, vt, &eo, &o1); } TICK();
+   { rnorm_t rn = {t16, gain + 4096, ns};   pool_run(p_rnorm, &rn);   /* attn_norm2 (output norm) */
+     rat_t   ra = {x, t16, gt_a, ns};       pool_run(p_resadd, &ra); } TICK();   /* x += tanh(gate_msa)*norm(attn) */
+   /* ---- FFN half (Z-Image: input RMSNorm+modulate, SiLU gate, OUTPUT RMSNorm, gated residual) ---- */
+@@ -413,13 +427,14 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
+     const gemm_geo_t gu = {NCB, NCB + 4, 0, Lu, 4, 4};
+     gemm_run_geo(h16, ntok, DIM + 128, WB(W_UG), 20480, mid, vt, &e, &gu); } TICK();   /* 2*10240 */
+   { if (!nolora) gemm_run(mid, ntok, 10240, WB(W_ADN), 128, Ld, vt);
+-    /* W_DN split-K x2: full K=10240 (kb=320) leaves RG=1 on 4 MB VTCM -> 44 MB weights are re-read for every 32-row group. */
+-    /* Two K=5120 halves (kb=160) allow RG=6 (~6x less traffic); the 2nd half adds its fp16 partial onto the 1st output (mode 7). */
+-    const int kb_dn = 160;   /* FFN/64 */
+-    const gemm_geo_t d0 = {2 * kb_dn, 2 * kb_dn, 0, 0, 0, 0}, d1 = {2 * kb_dn, 2 * kb_dn, kb_dn, 0, 0, 0};
+-    gemm_run_geo(mid, ntok, kb_dn * 32, WB(W_DN), DIM, t16, vt, 0, &d0);
+-    gemm_epi_t eh; memset(&eh, 0, sizeof eh); eh.mode = 7;
+-    gemm_run_geo(mid, ntok, kb_dn * 32, WB(W_DN), DIM, t16, vt, &eh, &d1); } TICK();
++    /* 013: W_DN split-K x4 (kb=80, RGmax=16 on 4 MB VTCM vs 6 for split-K x2) -> ~2.5x fewer weight re-reads.
++       The A/W slab strides stay 320 k tiles; only kofs advances by 80 per pass. */
++    const int kb_dn = 80;   /* FFN/128 */
++    gemm_epi_t eh; memset(&eh, 0, sizeof eh); eh.addprev = 1;
++    for (int s = 0; s < 4; s++) {
++      const gemm_geo_t d = {320, 320, s * kb_dn, 0, 0, 0};
++      gemm_run_geo(mid, ntok, kb_dn * 32, WB(W_DN), DIM, t16, vt, s ? &eh : 0, &d);
++    } } TICK();
+   { rnorm_t rn = {t16, gain + 11776, ns};  pool_run(p_rnorm, &rn);   /* ffn_norm2 (output norm) */
+     rat_t   ra = {x, t16, gt_f, ns};       pool_run(p_resadd, &ra); } TICK();   /* x += tanh(gate_mlp)*norm(ffn) */
+ done:
+diff --git a/zimage/hexagon/mega/gemm2.c b/zimage/hexagon/mega/gemm2.c
+index 985bf3a..0c12fa4 100644
+--- a/zimage/hexagon/mega/gemm2.c
++++ b/zimage/hexagon/mega/gemm2.c
+@@ -112,6 +112,10 @@ static void job_fn(void *a, int idx, int n) {
+       for (int t = 0; t < 2; t++) k_addhf_tile(vo + t * 1024, (const uint16_t *)(tiles + t * 2048), vo + t * 1024);
+       continue;
+     }
++    if (e && e->addprev) {   /* 013: merge K-split partial from O into VTCM tile before the normal epilogue */
++      const uint16_t *vo = (const uint16_t *)j->flush_dst_base + (j->dst_tile0 + (size_t)r * j->dst_stride_tiles) * 1024;
++      for (int t = 0; t < 2; t++) k_addhf_tile((uint16_t *)(tiles + t * 2048), (const uint16_t *)(tiles + t * 2048), vo + t * 1024);
++    }
+     if (e && e->mode == 5) {
+       k_situ_tile((const uint16_t *)tiles, (const uint16_t *)(tiles + 2048), (uint16_t *)tiles, e->tabs, e->scr + 12 * idx);
+       vcopy_range(j->flush_dst_base + (j->dst_tile0 + (size_t)r * j->dst_stride_tiles) * 2048, tiles, 2048);
+diff --git a/zimage/hexagon/mega/gemm2.h b/zimage/hexagon/mega/gemm2.h
+index 0053398..634ce74 100644
+--- a/zimage/hexagon/mega/gemm2.h
++++ b/zimage/hexagon/mega/gemm2.h
+@@ -14,6 +14,7 @@ typedef struct {   /* optional epilogue run by the pool workers on the finished
+   const uint16_t *prev;                 /* mode 4: residual with a K-split partial: x += gate*(tile + prev tile) */
+   const float *gain, *cosT, *sinT; int rope;   /* mode 3: per-head RMSNorm(+RoPE) on q/k once both panels of a head are written (O = DDR output) */
+   float qscale;                  /* mode 3: Q-norm scale 1/sqrt(128) (K=1.0): restores missing attention score scaling */
++  int addprev;                   /* 013: add O[tile] (first K-split partial) onto the VTCM tile before this epilogue */
+ } gemm_epi_t;
+ typedef struct { int lda, ldw, kofs; const uint16_t *A2; int lda2, nk2; } gemm_geo_t;   /* A2: the last nk2 K tiles of every A slab come from a second matrix (LoRA down result), lda2 = tiles per slab row of A2 */   /* tiles per A slab row, tiles per W n-block, first k tile of this (partial) K range */
+ void gemm_run_geo(const uint16_t *A, int M, int K, const uint16_t *W, int N, uint16_t *O, uint8_t *vtcm, const gemm_epi_t *epi, const gemm_geo_t *geo);
