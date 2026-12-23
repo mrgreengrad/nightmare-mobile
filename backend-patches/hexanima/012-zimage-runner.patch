@@ -2,7 +2,7 @@ diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 new file mode 100644
 --- /dev/null
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -0,0 +1,662 @@
+@@ -0,0 +1,666 @@
 +// zimagerun: Z-Image-Turbo DiT on the Hexagon NPU (SM7475/v69, 4MB VTCM).
 +//   Single-step DiT server for the sd.cpp hook (Anima-109 style): sd.cpp keeps the
 +//   Qwen3-4B text encoder and the flow-Euler sampler; this process does x_embedder,
@@ -456,9 +456,13 @@ new file mode 100644
 +    for (size_t i = 0; i < xb.size() / 4; i++) xr += (double)xp[i] * xp[i];
 +    fprintf(stderr, "ZIN sigma=%.4f x_rms=%.4f\n", sigma, sqrt(xr / (xb.size() / 4))); fflush(stderr); }
 +  int nTxtReal = cs.size() >= 2 ? cs[0] : (int)(cb.size() / (CAP_DIM * 4));
-+  // Match sd.cpp Rope::gen_z_image_ids: caption padded to SEQ_MULTI_OF (32) with cap_pad_token,
-+  // and ALL padded_context_len text positions get RoPE axis0 = t+1 (including the pad tail).
-+  int nTxt = nTxtReal + ((SEQ_MULTI - nTxtReal % SEQ_MULTI) % SEQ_MULTI);
++  // Z-Image-Turbo (8-step DMD distilled) falls into a periodic color/band attractor when the
++  // caption is very short (<~64 Qwen3 tokens), reproducing even on CPU golden. Repeat the
++  // caption's own embeddings (no extra TE, no wording change) up to 96 tokens as a built-in
++  // prompt enhancer; long prompts are untouched. Then pad to SEQ_MULTI_OF (32) with
++  // cap_pad_token, and give ALL padded text positions RoPE axis0 = t+1 (sd.cpp gen_z_image_ids).
++  int nTxtEff = nTxtReal < 96 ? 96 : nTxtReal;
++  int nTxt = nTxtEff + ((SEQ_MULTI - nTxtEff % SEQ_MULTI) % SEQ_MULTI);
 +  int Hl = H / PATCH, Wl = W / PATCH, nImg = Hl * Wl;
 +  int N = nImg + nTxt, ntok = (N + SEQ_MULTI - 1) / SEQ_MULTI * SEQ_MULTI;
 +
@@ -473,27 +477,27 @@ new file mode 100644
 +    const auto &cw0 = g_glue.get("cap_embedder.0.weight");   // RMSNorm weight [2560]
 +    const auto &cw1 = g_glue.get("cap_embedder.1.weight");   // [3840,2560]
 +    const auto &cb1 = g_glue.get("cap_embedder.1.bias");
-+    std::vector<f32> normed((size_t)nTxtReal * CAP_DIM);
-+    par_for(nTxtReal < 32 ? 1 : nTxtReal, [&](int t) {
-+      if (t >= nTxtReal) return;
-+      const f32 *row = ctx + (size_t)t * CAP_DIM;
++    std::vector<f32> normed((size_t)nTxtEff * CAP_DIM);
++    par_for(nTxtEff < 32 ? 1 : nTxtEff, [&](int t) {
++      if (t >= nTxtEff) return;
++      const f32 *row = ctx + (size_t)(t % nTxtReal) * CAP_DIM;
 +      f32 ss = 0; for (int i = 0; i < CAP_DIM; i++) ss += row[i] * row[i];
 +      f32 inv = 1.0f / sqrtf(ss / CAP_DIM + 1e-5f);
 +      f32 *out = normed.data() + (size_t)t * CAP_DIM;
 +      for (int i = 0; i < CAP_DIM; i++) out[i] = row[i] * inv * cw0[i];
 +    });
-+    par_for(nTxtReal < 32 ? 1 : nTxtReal, [&](int t) {
-+      if (t >= nTxtReal) return;
++    par_for(nTxtEff < 32 ? 1 : nTxtEff, [&](int t) {
++      if (t >= nTxtEff) return;
 +      linear(normed.data() + (size_t)t * CAP_DIM, txt.data() + (size_t)t * DIM, cw1, cb1, CAP_DIM, DIM);
 +    });
 +  }
 +  tt_cap = now() - tp_mark; tp_mark = now();
-+  // text pad tokens: cap_pad_token for positions [nTxtReal, nTxt)
++  // text pad tokens: cap_pad_token for positions [nTxtEff, nTxt)
 +  {
 +    const auto &pad = g_glue.get("cap_pad_token");
-+    int nTxtPad = nTxt - nTxtReal;
++    int nTxtPad = nTxt - nTxtEff;
 +    for (int j = 0; j < nTxtPad; j++)
-+      memcpy(txt.data() + (size_t)(nTxtReal + j) * DIM, pad.data(), DIM * 4);
++      memcpy(txt.data() + (size_t)(nTxtEff + j) * DIM, pad.data(), DIM * 4);
 +  }
 +
 +  // x_embedder: img latent [C][H][W] patch 2x2 -> [nImg][64] -> [nImg][3840]
