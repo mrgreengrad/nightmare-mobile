@@ -1,0 +1,196 @@
+# Z-Image-Turbo's decoder (FLUX.1-style AutoencoderKL, latent 16 ch) as a QNN context for Hexagon v69 (SM7475, 4 MB VTCM,
+# no FP16) + the 16-channel tiled runner vaetile16. Same recipes as hexanima-vae.yml (MOSS/Anima):
+#   * SM7475 must use w8a8 + soc_model 0 + vtcm 4 (fp16 DLC -> 0x138d; w8a16 -> 0xc26 on v69 MatMul).
+#   * preserve_io_datatype keeps the graph's z/img fp32 so vaetile16's host memcpy works.
+# Outputs: artifact hexanima-zimage-vae (zimage_vae_512.bin [1,16,64,64] -> [1,3,512,512], info json)
+#          artifact hexanima-zimage-vae-runner (libvaetile16.so)
+name: hexanima-zimage-vae
+
+on:
+  workflow_dispatch:
+    inputs:
+      qairt_version:
+        description: "QAIRT SDK version, full (<= the 2.51.0 runtime the app downloads)"
+        default: "2.50.0.260828"
+      tile_latents:
+        description: "Latent tile height T (64 = a 512x512 px tile)"
+        default: "64"
+      hexagon_tag:
+        description: "Tag of ghcr.io/snapdragon-toolchain/arm64-android (NDK for the runner)"
+        default: "v0.8"
+
+permissions:
+  contents: read
+
+env:
+  QV: ${{ inputs.qairt_version || '2.50.0.260828' }}
+  TILE: ${{ inputs.tile_latents || '64' }}
+  HX_TAG: ${{ inputs.hexagon_tag || 'v0.8' }}
+  # zhiyuanasad/z_image_turbo_adreno vae.safetensors -- the exact file the app's Z-Image install downloads.
+  ZVAE_URL: https://huggingface.co/zhiyuanasad/z_image_turbo_adreno/resolve/main/vae.safetensors
+  ZVAE_SHA256: afc8e28272cd15db3919bacdb6918ce9c1ed22e96cb12c4d5ed0fba823529e38
+  ZVAE_BYTES: "335304388"
+
+jobs:
+  context:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore the QAIRT zip
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/qairt-zip
+          key: qairt-zip-${{ env.QV }}
+
+      - name: Download the QAIRT SDK
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/qairt-zip
+          URL="https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/$QV/v$QV.zip"
+          want=$(curl -s -o /dev/null -D - -L -r 0-0 "$URL" | grep -i '^content-range' | tail -1 | tr -d '\r' | sed 's|.*/||')
+          echo "expected $want bytes"
+          curl -sS -L --fail --retry 5 --retry-delay 10 -o ~/qairt-zip/qairt.zip "$URL"
+          got=$(stat -c %s ~/qairt-zip/qairt.zip)
+          if [ "$got" != "$want" ]; then echo "::error::downloaded $got bytes, expected $want"; exit 1; fi
+          ls -l ~/qairt-zip
+
+      - name: Save the QAIRT zip
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/qairt-zip
+          key: qairt-zip-${{ env.QV }}
+
+      - name: Unpack the parts the converter and the generator need
+        run: |
+          set -euo pipefail
+          mkdir -p ~/sdk
+          unzip -q ~/qairt-zip/qairt.zip "qairt/$QV/bin/*" "qairt/$QV/lib/python/*" "qairt/$QV/lib/x86_64-linux-clang/*" \
+            "qairt/$QV/include/QNN/*" "qairt/$QV/sdk.yaml" -d ~/sdk
+          echo "QAIRT_ROOT=$HOME/sdk/qairt/$QV" >> "$GITHUB_ENV"
+          grep -E "^(version|build_id)" ~/sdk/qairt/$QV/sdk.yaml
+          du -sh ~/sdk
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Python environment (QAIRT's pinned packages, torch CPU, onnx)
+        run: |
+          set -euo pipefail
+          python -m venv ~/venv
+          . ~/venv/bin/activate
+          python -m pip install -q --upgrade pip
+          python "$QAIRT_ROOT/bin/check-python-dependency" | tail -45
+          pip install -q torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install -q onnx==1.16.1 "numpy==1.26.4"
+          pip list 2>/dev/null | grep -iE "^(torch|onnx|numpy|protobuf) "
+          echo "$HOME/venv/bin" > "$RUNNER_TEMP/venvbin"
+
+      - name: System libraries the SDK tools link
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q libc++1 libc++abi1 libtinfo5 2>&1 | tail -3 || true
+
+      - name: Fetch and check the weights
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/vae"
+          curl -sS -L --fail --retry 5 -o "$RUNNER_TEMP/vae/vae.safetensors" "$ZVAE_URL"
+          [ "$(stat -c %s "$RUNNER_TEMP/vae/vae.safetensors")" = "$ZVAE_BYTES" ] || { echo "::error::weights size"; exit 1; }
+          echo "$ZVAE_SHA256  $RUNNER_TEMP/vae/vae.safetensors" | sha256sum -c -
+
+      - name: Export decoder ONNX, convert + w8a8 quantise + context (v69, VTCM 4, soc 0)
+        run: |
+          set -euo pipefail
+          . ~/venv/bin/activate
+          set +u; source "$QAIRT_ROOT/bin/envsetup.sh" >/dev/null; set -u
+          export QNN_SDK_ROOT=$QAIRT_ROOT
+          LIB=$QAIRT_ROOT/lib/x86_64-linux-clang
+          W="$RUNNER_TEMP/ctx"; mkdir -p "$W"; cd "$W"
+          T=$TILE; PX=$((T * 8)); N=zimage_vae_${PX}
+          echo "::group::export $N.onnx (T=$T)"
+          python -I "$GITHUB_WORKSPACE/engines/hexanima/export_vae_zimage.py" "$RUNNER_TEMP/vae/vae.safetensors" "$N.onnx" "$T"
+          ls -l "$N.onnx"
+          echo "::endgroup::"
+          echo "::group::qairt-converter + qairt-quantizer w8a8"
+          qairt-converter --onnx_no_simplification --input_network "$N.onnx" --output_path "$N.dlc" --preserve_io_datatype z img
+          echo "$PWD/$N.onnx.z.bin" > calib.txt
+          qairt-quantizer --input_dlc "$N.dlc" --output_dlc "${N}_int.dlc" --input_list calib.txt \
+            --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 32 --preserve_io_datatype
+          cp "${N}_int.dlc" "$N.dlc"
+          echo "::endgroup::"
+          echo "::group::context binary (dsp_arch v69, soc_model 0, vtcm 4, burst)"
+          cat > htp_config_$N.json <<EOF
+          {"graphs":[{"vtcm_mb":4,"graph_names":["$N"],"O":3.0}],"devices":[{"dsp_arch":"v69","soc_model":0,"cores":[{"perf_profile":"burst","rpc_control_latency":100}]}]}
+          EOF
+          cat > htp_backend_$N.json <<EOF
+          {"backend_extensions":{"shared_library_path":"libQnnHtpNetRunExtensions.so","config_file_path":"$PWD/htp_config_$N.json"}}
+          EOF
+          mkdir -p out
+          qnn-context-binary-generator --dlc_path "$N.dlc" --model "$LIB/libQnnModelDlc.so" --backend "$LIB/libQnnHtp.so" \
+            --output_dir out --binary_file "$N" --config_file "htp_backend_$N.json" --log_level warn
+          cp "out/$N.bin" "$N.bin"
+          ls -l "$N.bin"; sha256sum "$N.bin"
+          qnn-context-binary-utility --context_binary "$N.bin" --json_file "$N.info.json" >/dev/null
+          python - "$N.info.json" <<'PY'
+import json, sys
+j = json.load(open(sys.argv[1]))
+def walk(o):
+    if isinstance(o, dict):
+        if "dimensions" in o and "name" in o:
+            print("tensor", o.get("name"), "dims", o.get("dimensions"), "type", o.get("dataType"))
+        for v in o.values(): walk(v)
+    elif isinstance(o, list):
+        for v in o: walk(v)
+walk(j)
+PY
+          echo "::endgroup::"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hexanima-zimage-vae
+          path: |
+            ${{ runner.temp }}/ctx/zimage_vae_*.bin
+            ${{ runner.temp }}/ctx/zimage_vae_*.info.json
+
+  runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: QNN headers of the same QAIRT
+        run: |
+          set -euo pipefail
+          python3 -I engines/hexanima/qairt_extract.py "$QV" "$RUNNER_TEMP/qnn" include/QNN/ sdk.yaml
+          grep -E "^(version|build_id)" "$RUNNER_TEMP/qnn/sdk.yaml"
+
+      - name: Build vaetile16 in the toolchain image
+        run: |
+          set -euo pipefail
+          IMG=ghcr.io/snapdragon-toolchain/arm64-android:$HX_TAG
+          docker pull -q "$IMG"
+          mkdir -p "$RUNNER_TEMP/out"
+          docker run --rm --platform linux/amd64 -v "$GITHUB_WORKSPACE:/work:ro" -v "$RUNNER_TEMP/qnn:/qnn:ro" \
+            -v "$RUNNER_TEMP/out:/out" "$IMG" bash -c '
+              set -euo pipefail
+              NDKR=$(ls -d /opt/android-ndk-r* | sort -V | tail -1)
+              A=$NDKR/toolchains/llvm/prebuilt/linux-x86_64/bin
+              CXX="$A/aarch64-linux-android29-clang++ -std=c++17 -O2 -w -I/qnn/include/QNN -static-libstdc++"
+              $CXX /work/engines/hexanima/vaetile16.cpp -o /out/libvaetile16.so -ldl -llog
+              $A/llvm-strip --strip-all /out/libvaetile16.so
+              $A/llvm-readelf -d /out/libvaetile16.so | grep NEEDED
+            '
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/out"
+          ls -l "$RUNNER_TEMP/out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hexanima-zimage-vae-runner
+          path: ${{ runner.temp }}/out/libvaetile16.so
