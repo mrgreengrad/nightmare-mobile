@@ -1,6 +1,7 @@
 // vaetile16 (Z-Image): tiled decode of any size with ONE fixed-size FLUX.1-style decoder context (z tile [16,T,T] -> 8T px).
 // Same protocol as MOSS vaetile, 16 latent channels instead of 32.
-// commands: "run Z W H OUT" (Z = fp32 [16][H/8][W/8]; OUT = fp32 [3][H][W] in [-1,1]), "quit".
+// commands: "run Z W H OUT" (Z = fp32 [16][H/8][W/8]; OUT = fp32 [3][H][W] in [0,1], matching
+// sd.cpp VAE::decode's scale_input = (decoder[-1,1] + 1) * 0.5 clamped), "quit".
 // (vaerun original header:) persistent runner for ONE single-input/single-output QNN HTP context binary (the TAEHV VAE decoder). Tensors may be fp32 or fp16 in the
 // binary; files are always fp32. Commands on stdin: "run IN OUT" -> prints "done <ms>"; "quit".
 // usage: vaerun BACKEND.so SYSTEM.so CONTEXT.bin
@@ -156,7 +157,16 @@ int main(int argc, char** argv) {
     }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count();
     if (!ok) { fprintf(stderr, "execute failed\n"); printf("error\n"); fflush(stdout); continue; }
-    for (size_t i = 0; i < wsum.size(); i++) { const float inv = 1.f / std::max(wsum[i], 1e-6f); for (int c = 0; c < 3; c++) acc[(size_t)c * H * W + i] *= inv; }
+    // sd.cpp's VAE::decode maps the decoder's [-1,1] output to [0,1] before returning
+    // (scale_tensor_to_0_1); patch 125 returns our output directly, so do the same here.
+    for (size_t i = 0; i < wsum.size(); i++) {
+      const float inv = 1.f / std::max(wsum[i], 1e-6f);
+      for (int c = 0; c < 3; c++) {
+        const size_t at = (size_t)c * H * W + i;
+        const float v = (acc[at] * inv + 1.f) * 0.5f;
+        acc[at] = std::max(0.f, std::min(1.f, v));
+      }
+    }
     FILE* f = fopen(fo.c_str(), "wb"); fwrite(acc.data(), 4, acc.size(), f); fclose(f);
     printf("done %.0f\n", ms); fflush(stdout);
   }
