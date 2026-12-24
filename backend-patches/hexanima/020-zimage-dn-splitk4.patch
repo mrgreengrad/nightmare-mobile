@@ -1,0 +1,37 @@
+diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
+--- a/moss/hexagon/mega/kern.h
++++ b/moss/hexagon/mega/kern.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ /* 015: Z-Image runner LOWRES is host-side only; no kernel-tree change. */
+ /* 017: Z-Image runner cap_embedder caching (host-side only). */
+ /* 019: Z-Image parallel weight-pack loader (runner host side only). */
++/* 020: Z-Image W_DN split-K x4 (kernel tree only). */
+ /* Z-Image kernel tree is generated from this MOSS tree (see backend-patches/hexanima/011):
+    cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
+diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
+index a7b056d..c25883c 100644
+--- a/zimage/hexagon/mega/blk.c
++++ b/zimage/hexagon/mega/blk.c
+@@ -413,13 +413,15 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
+     const gemm_geo_t gu = {NCB, NCB + 4, 0, Lu, 4, 4};
+     gemm_run_geo(h16, ntok, DIM + 128, WB(W_UG), 20480, mid, vt, &e, &gu); } TICK();   /* 2*10240 */
+   { if (!nolora) gemm_run(mid, ntok, 10240, WB(W_ADN), 128, Ld, vt);
+-    /* W_DN split-K x2: full K=10240 (kb=320) leaves RG=1 on 4 MB VTCM -> 44 MB weights are re-read for every 32-row group. */
+-    /* Two K=5120 halves (kb=160) allow RG=6 (~6x less traffic); the 2nd half adds its fp16 partial onto the 1st output (mode 7). */
+-    const int kb_dn = 160;   /* FFN/64 */
+-    const gemm_geo_t d0 = {2 * kb_dn, 2 * kb_dn, 0, 0, 0, 0}, d1 = {2 * kb_dn, 2 * kb_dn, kb_dn, 0, 0, 0};
+-    gemm_run_geo(mid, ntok, kb_dn * 32, WB(W_DN), DIM, t16, vt, 0, &d0);
++    /* 020: W_DN split-K x4 (kb=80 -> RG=17 on 4 MB VTCM instead of 6 with kb=160).
++       Fewer row groups means the 39 MB weight pack is re-read ~3x less often; each
++       extra K segment adds its fp16 partial onto the first output (mode 7). */
++    const int kb_dn = 80, kb_full = 10240 / 32, nseg = kb_full / kb_dn;
+     gemm_epi_t eh; memset(&eh, 0, sizeof eh); eh.mode = 7;
+-    gemm_run_geo(mid, ntok, kb_dn * 32, WB(W_DN), DIM, t16, vt, &eh, &d1); } TICK();
++    for (int sg = 0; sg < nseg; sg++) {
++      const gemm_geo_t d = {kb_full, kb_full, sg * kb_dn, 0, 0, 0};
++      gemm_run_geo(mid, ntok, kb_dn * 32, WB(W_DN), DIM, t16, vt, sg ? &eh : 0, &d);
++    } } TICK();
+   { rnorm_t rn = {t16, gain + 11776, ns};  pool_run(p_rnorm, &rn);   /* ffn_norm2 (output norm) */
+     rat_t   ra = {x, t16, gt_f, ns};       pool_run(p_resadd, &ra); } TICK();   /* x += tanh(gate_mlp)*norm(ffn) */
+ done:
