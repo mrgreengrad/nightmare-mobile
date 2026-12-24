@@ -1,0 +1,120 @@
+diff --git a/src/conditioning/conditioner.hpp b/src/conditioning/conditioner.hpp
+index f516dee..83d7b50 100644
+--- a/src/conditioning/conditioner.hpp
++++ b/src/conditioning/conditioner.hpp
+@@ -18,9 +18,13 @@
+ #include "model_loader.h"
+ #include "json.hpp"
+ #include <algorithm>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <fstream>
++#include <sys/stat.h>
+ #include <thread>
++#include <unistd.h>
+ 
+ struct SDCondition {
+     sd::Tensor<float> c_crossattn;
+@@ -2358,6 +2362,59 @@ struct LLMEmbedder : public Conditioner {
+ 
+     SDCondition get_learned_condition(int n_threads,
+                                       const ConditionerParams& conditioner_params) override {
++        // dit/129: opt-in cross-process TE cache (NM_DIT_TE_CACHE=<dir>). Z-Image's Qwen3-4B
++        // text encoder runs on CPU and takes ~44s for a long prompt; the finished condition
++        // depends only on (model version, prompt text), not on seed / resolution / steps, so a
++        // second render of the same prompt can reuse it verbatim.
++        std::string te_cache_path;
++        if (sd_version_is_z_image(version) && conditioner_params.ref_images == nullptr) {
++            if (const char *cdir = getenv("NM_DIT_TE_CACHE"); cdir && cdir[0]) {
++                uint64_t h = 1469598103934665603ULL ^ (uint64_t)version;
++                for (unsigned char c : conditioner_params.text) { h ^= c; h *= 1099511628211ULL; }
++                char name[64];
++                snprintf(name, sizeof name, "zimage_te_v1_%016llx.bin", (unsigned long long)h);
++                te_cache_path = std::string(cdir) + "/" + name;
++                FILE *f = fopen(te_cache_path.c_str(), "rb");
++                if (f) {
++                    uint32_t magic = 0, ver = 0;
++                    int64_t cn = 0, vn = 0, ex = 0;
++                    bool ok = fread(&magic, 4, 1, f) == 1 && magic == 0x54454331u
++                           && fread(&ver, 4, 1, f) == 1 && ver == 1
++                           && fread(&cn, sizeof cn, 1, f) == 1
++                           && fread(&vn, sizeof vn, 1, f) == 1
++                           && fread(&ex, sizeof ex, 1, f) == 1;
++                    auto read_tensor = [&](sd::Tensor<float> &t, int64_t count) -> bool {
++                        if (count <= 0) return true;
++                        int64_t d[4];
++                        if (fread(d, sizeof d, 1, f) != 1) return false;
++                        t = sd::Tensor<float>({d[0], d[1], d[2], d[3]});
++                        return (int64_t)t.numel() == count &&
++                               fread(t.data(), sizeof(float), count, f) == count;
++                    };
++                    if (ok) {
++                        sd::Tensor<float> cc, cv;
++                        std::vector<sd::Tensor<float>> exv;
++                        ok = read_tensor(cc, cn) && read_tensor(cv, vn);
++                        for (int64_t i = 0; ok && i < ex; i++) {
++                            int64_t ec = 0;
++                            if (fread(&ec, sizeof ec, 1, f) != 1) { ok = false; break; }
++                            sd::Tensor<float> et;
++                            ok = read_tensor(et, ec);
++                            if (ok) exv.push_back(std::move(et));
++                        }
++                        fclose(f);
++                        if (ok && !cc.empty()) {
++                            LOG_INFO("TE cache hit: %s", te_cache_path.c_str());
++                            SDCondition result;
++                            result.c_crossattn        = std::move(cc);
++                            result.c_vector           = std::move(cv);
++                            result.extra_c_crossattns = std::move(exv);
++                            return result;
++                        }
++                    } else fclose(f);
++                }
++            }
++        }
+         std::string prompt;
+         std::pair<int, int> prompt_attn_range;
+         std::vector<std::string> extra_prompts;
+@@ -3206,6 +3263,41 @@ struct LLMEmbedder : public Conditioner {
+         result.c_crossattn        = std::move(hidden_states);
+         result.extra_c_crossattns = std::move(extra_hidden_states_vec);
+         result.c_vector           = std::move(text_mask);
++        if (!te_cache_path.empty() && !result.c_crossattn.empty()) {
++            size_t slash = te_cache_path.rfind('/');
++            if (slash != std::string::npos) mkdir(te_cache_path.substr(0, slash).c_str(), 0755);
++            std::string tmp = te_cache_path + ".tmp";
++            FILE *f = fopen(tmp.c_str(), "wb");
++            if (f) {
++                uint32_t magic = 0x54454331u, ver = 1;
++                int64_t cn = result.c_crossattn.numel();
++                int64_t vn = result.c_vector.empty() ? 0 : result.c_vector.numel();
++                int64_t ex = (int64_t)result.extra_c_crossattns.size();
++                auto shape4 = [](const sd::Tensor<float> &t) {
++                    auto sh = t.shape(); int64_t d[4] = {0, 0, 0, 0};
++                    for (size_t i = 0; i < sh.size() && i < 4; i++) d[i] = sh[i];
++                    return d;
++                };
++                auto write_tensor = [&](const sd::Tensor<float> &t) -> bool {
++                    auto d = shape4(t);
++                    return fwrite(d, sizeof d, 1, f) == 1 &&
++                           (t.empty() || fwrite(t.data(), sizeof(float), t.numel(), f) == t.numel());
++                };
++                bool ok = fwrite(&magic, 4, 1, f) == 1 && fwrite(&ver, 4, 1, f) == 1
++                       && fwrite(&cn, sizeof cn, 1, f) == 1
++                       && fwrite(&vn, sizeof vn, 1, f) == 1
++                       && fwrite(&ex, sizeof ex, 1, f) == 1
++                       && write_tensor(result.c_crossattn);
++                if (ok && vn > 0) ok = write_tensor(result.c_vector);
++                for (size_t i = 0; ok && i < result.extra_c_crossattns.size(); i++) {
++                    int64_t ec = result.extra_c_crossattns[i].numel();
++                    ok = fwrite(&ec, sizeof ec, 1, f) == 1 && write_tensor(result.extra_c_crossattns[i]);
++                }
++                if (fclose(f) == 0 && ok && rename(tmp.c_str(), te_cache_path.c_str()) == 0)
++                    LOG_INFO("TE cache store: %s", te_cache_path.c_str());
++                else unlink(tmp.c_str());
++            }
++        }
+         if (version == VERSION_QWEN_IMAGE_2_1) {
+             auto slots = sd::Tensor<int32_t>::zeros({result.c_crossattn.shape()[1]});
+             for (size_t i = 0; i < image_embeds.size(); ++i) {
