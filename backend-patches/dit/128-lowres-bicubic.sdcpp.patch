@@ -1,0 +1,35 @@
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -2630,6 +2630,29 @@
+                     int64_t x1i    = std::min(std::max<int64_t>(x0i + 1, 0), Wl - 1);
+                     x0i            = std::min(std::max<int64_t>(x0i, 0), Wl - 1);
+-                    const float up = (1 - wy) * ((1 - wx) * b[y0 * Wl + x0i] + wx * b[y0 * Wl + x1i]) +
+-                                     wy * ((1 - wx) * b[y1 * Wl + x0i] + wx * b[y1 * Wl + x1i]);
++                    const char *nm_bic = std::getenv("NM_LOWRES_BICUBIC");
++                    float up;
++                    if (nm_bic && std::atoi(nm_bic) > 0) {
++                        /* 128: Catmull-Rom bicubic upsample of the low-res x0 estimate; sharper than
++                           bilinear so one extra low-res step stays clean before detail starts to blur. */
++                        auto cr = [](float a, float b0, float c0, float d0, float t) -> float {
++                            return 0.5f * (2 * b0 + (-a + c0) * t +
++                                           (2 * a - 5 * b0 + 4 * c0 - d0) * t * t +
++                                           (-a + 3 * b0 - 3 * c0 + d0) * t * t * t);
++                        };
++                        float col[4];
++                        for (int dy = -1; dy <= 2; dy++) {
++                            const int64_t sy = std::min(std::max<int64_t>(y0 + dy, 0), Hl - 1);
++                            float row[4];
++                            for (int dx = -1; dx <= 2; dx++) {
++                                const int64_t sx = std::min(std::max<int64_t>(x0i + dx, 0), Wl - 1);
++                                row[dx + 1] = b[sy * Wl + sx];
++                            }
++                            col[dy + 1] = cr(row[0], row[1], row[2], row[3], wx);
++                        }
++                        up = cr(col[0], col[1], col[2], col[3], wy);
++                    } else {
++                        up = (1 - wy) * ((1 - wx) * b[y0 * Wl + x0i] + wx * b[y0 * Wl + x1i]) +
++                             wy * ((1 - wx) * b[y1 * Wl + x0i] + wx * b[y1 * Wl + x1i]);
++                    }
+                     const int64_t i = (c * H + y) * W + xx;
+                     xo[i]           = up;
