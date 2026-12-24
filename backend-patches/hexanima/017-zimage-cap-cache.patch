@@ -1,0 +1,89 @@
+diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
+--- a/moss/hexagon/mega/kern.h
++++ b/moss/hexagon/mega/kern.h
+@@ -1,4 +1,5 @@
+ #pragma once
+ /* 015: Z-Image runner LOWRES is host-side only; no kernel-tree change. */
++/* 017: Z-Image runner cap_embedder caching (host-side only). */
+ /* Z-Image kernel tree is generated from this MOSS tree (see backend-patches/hexanima/011):
+    cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
+diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
+index d76742f..c622df4 100644
+--- a/zimage/zimagerun/zimagerun.cpp
++++ b/zimage/zimagerun/zimagerun.cpp
+@@ -510,34 +510,50 @@ static bool render_step(const std::string &root, int n, const std::string &packd
+   tt_emb = now() - tp_mark; tp_mark = now();
+ 
+   // cap_embedder: txt [nTxt][2560] -> [nTxt][3840] (RMSNorm then Linear)
++  // 017: depends only on the caption embedding (ctx.bin) and glue weights, never on sigma
++  // or the latent; one runner process renders a single image, so cache the finished
++  // [nTxt][DIM] text block across its 8 steps (bit-identical, saves ~0.25s x 7).
+   std::vector<f32> txt((size_t)ntok * DIM, 0);   // padded to ntok (text at front)
+-  {
+-    const f32 *ctx = (const f32 *)cb.data();
+-    const auto &cw0 = g_glue.get("cap_embedder.0.weight");   // RMSNorm weight [2560]
+-    const auto &cw1 = g_glue.get("cap_embedder.1.weight");   // [3840,2560]
+-    const auto &cb1 = g_glue.get("cap_embedder.1.bias");
+-    std::vector<f32> normed((size_t)nTxtEff * CAP_DIM);
+-    par_for(nTxtEff < 32 ? 1 : nTxtEff, [&](int t) {
+-      if (t >= nTxtEff) return;
+-      const f32 *row = ctx + (size_t)(t % nTxtReal) * CAP_DIM;
+-      f32 ss = 0; for (int i = 0; i < CAP_DIM; i++) ss += row[i] * row[i];
+-      f32 inv = 1.0f / sqrtf(ss / CAP_DIM + 1e-5f);
+-      f32 *out = normed.data() + (size_t)t * CAP_DIM;
+-      for (int i = 0; i < CAP_DIM; i++) out[i] = row[i] * inv * cw0[i];
+-    });
+-    par_for(nTxtEff < 32 ? 1 : nTxtEff, [&](int t) {
+-      if (t >= nTxtEff) return;
+-      linear(normed.data() + (size_t)t * CAP_DIM, txt.data() + (size_t)t * DIM, cw1, cb1, CAP_DIM, DIM);
+-    });
++  static std::vector<f32> cap_cache;
++  static std::vector<uint8_t> cap_key;
++  static size_t cap_rows = 0;
++  const bool cap_hit = !cap_cache.empty() && cap_rows == (size_t)nTxt
++                    && cap_key.size() == cb.size()
++                    && memcmp(cap_key.data(), cb.data(), cb.size()) == 0;
++  if (cap_hit) {
++    memcpy(txt.data(), cap_cache.data(), cap_rows * DIM * 4);
++  } else {
++    {
++      const f32 *ctx = (const f32 *)cb.data();
++      const auto &cw0 = g_glue.get("cap_embedder.0.weight");   // RMSNorm weight [2560]
++      const auto &cw1 = g_glue.get("cap_embedder.1.weight");   // [3840,2560]
++      const auto &cb1 = g_glue.get("cap_embedder.1.bias");
++      std::vector<f32> normed((size_t)nTxtEff * CAP_DIM);
++      par_for(nTxtEff < 32 ? 1 : nTxtEff, [&](int t) {
++        if (t >= nTxtEff) return;
++        const f32 *row = ctx + (size_t)(t % nTxtReal) * CAP_DIM;
++        f32 ss = 0; for (int i = 0; i < CAP_DIM; i++) ss += row[i] * row[i];
++        f32 inv = 1.0f / sqrtf(ss / CAP_DIM + 1e-5f);
++        f32 *out = normed.data() + (size_t)t * CAP_DIM;
++        for (int i = 0; i < CAP_DIM; i++) out[i] = row[i] * inv * cw0[i];
++      });
++      par_for(nTxtEff < 32 ? 1 : nTxtEff, [&](int t) {
++        if (t >= nTxtEff) return;
++        linear(normed.data() + (size_t)t * CAP_DIM, txt.data() + (size_t)t * DIM, cw1, cb1, CAP_DIM, DIM);
++      });
++    }
++    // text pad tokens: cap_pad_token for positions [nTxtEff, nTxt)
++    {
++      const auto &pad = g_glue.get("cap_pad_token");
++      int nTxtPad = nTxt - nTxtEff;
++      for (int j = 0; j < nTxtPad; j++)
++        memcpy(txt.data() + (size_t)(nTxtEff + j) * DIM, pad.data(), DIM * 4);
++    }
++    cap_cache.assign(txt.data(), txt.data() + (size_t)nTxt * DIM);
++    cap_key = cb;
++    cap_rows = (size_t)nTxt;
+   }
+   tt_cap = now() - tp_mark; tp_mark = now();
+-  // text pad tokens: cap_pad_token for positions [nTxtEff, nTxt)
+-  {
+-    const auto &pad = g_glue.get("cap_pad_token");
+-    int nTxtPad = nTxt - nTxtEff;
+-    for (int j = 0; j < nTxtPad; j++)
+-      memcpy(txt.data() + (size_t)(nTxtEff + j) * DIM, pad.data(), DIM * 4);
+-  }
+ 
+   // x_embedder: img latent [C][H][W] patch 2x2 -> [nImg][64] -> [nImg][3840]
+   std::vector<f32> img((size_t)ntok * DIM, 0);   // padded to ntok (img at front, length nImg)
