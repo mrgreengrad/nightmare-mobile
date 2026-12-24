@@ -1,0 +1,119 @@
+diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
+--- a/moss/hexagon/mega/kern.h
++++ b/moss/hexagon/mega/kern.h
+@@ -1,8 +1,9 @@
+ #pragma once
+ /* 015: Z-Image runner LOWRES is host-side only; no kernel-tree change. */
+ /* 017: Z-Image runner cap_embedder caching (host-side only). */
+ /* 019: Z-Image parallel weight-pack loader (runner host side only). */
+ /* 020: Z-Image W_DN split-K x4 (kernel tree only). */
+ /* 021: Z-Image host-side timing probe (runner host side only). */
+ /* 022: Z-Image AdaLN mod precompute on background CPU thread (runner host side only). */
++/* 023: Z-Image W_UG split-K x2 + blob M_UGACC (kernel tree + runner). */
+ /* Z-Image kernel tree is generated from this MOSS tree (see backend-patches/hexanima/011):
+    cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
+diff --git a/zimage/hexagon/mega/blk_meta.h b/zimage/hexagon/mega/blk_meta.h
+index 2157641..41ad20d 100644
+--- a/zimage/hexagon/mega/blk_meta.h
++++ b/zimage/hexagon/mega/blk_meta.h
+@@ -3,7 +3,7 @@
+    Derived from MOSS tree; all tile offsets recomputed for hidden=3840 (NCB=120), FFN=10240.
+    q8 tile record = 1152 B; kb = NCB+4 = 124 (4 extra K tiles hold LoRA-B / bias). */
+ enum { M_X = 0, M_COS, M_SIN, M_H, M_Q, M_K, M_V, M_O, M_T, M_MID, M_LQ, M_LO, M_LU, M_LD,
+-       M_NTOK, M_NVALID, M_STOP, M_NW, M_REL, M_FIRST, M_MODE, M_NCB, M_FMT, M_ROWS, M_CS, M_WOFF, M_MOD, M_NMETA };   /* M_WOFF: byte offset of this pack inside the weights buffer */   /* MODE 20: TE delta-net layer, 21: TE full-attention layer (pack = header table + matrices + f32 vectors), M_ROWS: fp32 row scratch, M_CS: rope cos/sin rows [T][64] */   /* M_NCB: hidden/32 (0 = 96); MODE 10: TE ffn test (rms+gate/up q4a swiglu + down q8 + residual) */   /* M_MODE: 0 DiT block, 1 text-refiner block (L buffers pre-filled with the bias tile by the host, LoRA-A GEMMs skipped), 2 text projection (x32 += gate*(text16 * Wp + bias)) */
++       M_NTOK, M_NVALID, M_STOP, M_NW, M_REL, M_FIRST, M_MODE, M_NCB, M_FMT, M_ROWS, M_CS, M_WOFF, M_MOD, M_UGACC, M_NMETA };   /* M_WOFF: byte offset of this pack inside the weights buffer */   /* MODE 20: TE delta-net layer, 21: TE full-attention layer (pack = header table + matrices + f32 vectors), M_ROWS: fp32 row scratch, M_CS: rope cos/sin rows [T][64] */   /* M_NCB: hidden/32 (0 = 96); MODE 10: TE ffn test (rms+gate/up q4a swiglu + down q8 + residual) */   /* M_MODE: 0 DiT block, 1 text-refiner block (L buffers pre-filled with the bias tile by the host, LoRA-A GEMMs skipped), 2 text projection (x32 += gate*(text16 * Wp + bias)) */
+ /* byte offsets inside one blkNN.bin (see anima/moss/export_moss.py): q8 tile records 1152 B per 32x32 tile, [nb][kb'] with LoRA-B rows appended (kb' = kb + 4) */
+ /* Matrix tile shapes (from blk.c gemm_run_geo K/N):
+      W_Q/K/V/O [120 nb][124 kb]   qkv: K=DIM+128, geo ldw=NCB+4
+diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
+index c25883c..59c18ef 100644
+--- a/zimage/hexagon/mega/blk.c
++++ b/zimage/hexagon/mega/blk.c
+@@ -317,7 +317,7 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
+   // sequence<uint8> mod marshal limit (mega_block returned 0x27). The host writes it into
+   // the blob's M_MOD region instead; modp/modlen are kept for the IDL signature only.
+   float *x = (float *)BUF(M_X); const float *mod = (const float *)BUF(M_MOD), *gain = (const float *)(wts + W_GAIN), *cosT = (const float *)BUF(M_COS), *sinT = (const float *)BUF(M_SIN);
+-  u16 *h16 = (u16 *)BUF(M_H), *q16 = (u16 *)BUF(M_Q), *k16 = (u16 *)BUF(M_K), *v16 = (u16 *)BUF(M_V), *o16 = (u16 *)BUF(M_O), *t16 = (u16 *)BUF(M_T), *mid = (u16 *)BUF(M_MID);
++  u16 *h16 = (u16 *)BUF(M_H), *q16 = (u16 *)BUF(M_Q), *k16 = (u16 *)BUF(M_K), *v16 = (u16 *)BUF(M_V), *o16 = (u16 *)BUF(M_O), *t16 = (u16 *)BUF(M_T), *mid = (u16 *)BUF(M_MID), *ugacc = (u16 *)BUF(M_UGACC);
+   u16 *Lq = (u16 *)BUF(M_LQ), *Lo = (u16 *)BUF(M_LO), *Lu = (u16 *)BUF(M_LU), *Ld = (u16 *)BUF(M_LD);
+   static HVX_Vector LM[MAXNCB] __attribute__((aligned(128))), LN[MAXNCB] __attribute__((aligned(128)));
+   static float g_zero[4096] __attribute__((aligned(128)));
+@@ -409,9 +409,17 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
+   k_rms_prep(LM, LN, gain + 7936, sh_f, sc_f);             /* ffn_norm1 */
+   pool_run(p_ln, &P); TICK();
+   { if (!nolora) gemm_run(h16, ntok, DIM, WB(W_AUG), 128, Lu, vt);
+-    gemm_epi_t e; memset(&e, 0, sizeof e); e.mode = 6; e.tabs = g_tabs2; e.scr = g_scr;   /* Z-Image: SiLU gate (was mode5 SiTU) */
+-    const gemm_geo_t gu = {NCB, NCB + 4, 0, Lu, 4, 4};
+-    gemm_run_geo(h16, ntok, DIM + 128, WB(W_UG), 20480, mid, vt, &e, &gu); } TICK();   /* 2*10240 */
++    /* 023: W_UG split-K x2 (kb=62 -> RG=22 on 4 MB VTCM instead of 9 with kb=124).
++       The 91 MB W_UG pack is re-read ~2.5x fewer times; the 2nd half adds its fp16
++       partial onto ugacc (mode 7) and gemm_ug_swiglu applies the Z-Image SiLU gate
++       (was mode 6 fused) from [ntok][20480] ugacc into [ntok][10240] mid. */
++    const int kb_ug = 62, nseg = 2;
++    gemm_epi_t eh; memset(&eh, 0, sizeof eh); eh.mode = 7;
++    for (int sg = 0; sg < nseg; sg++) {
++      const gemm_geo_t g = {NCB, NCB + 4, sg * kb_ug, sg + 1 == nseg ? Lu : 0, 4, sg + 1 == nseg ? 4 : 0};
++      gemm_run_geo(h16, ntok, kb_ug * 32, WB(W_UG), 20480, ugacc, vt, sg ? &eh : 0, &g);
++    }
++    gemm_ug_swiglu(ugacc, mid, ns, g_tabs2, g_scr); } TICK();   /* 2*10240 */
+   { if (!nolora) gemm_run(mid, ntok, 10240, WB(W_ADN), 128, Ld, vt);
+     /* 020: W_DN split-K x4 (kb=80 -> RG=17 on 4 MB VTCM instead of 6 with kb=160).
+        Fewer row groups means the 39 MB weight pack is re-read ~3x less often; each
+diff --git a/zimage/hexagon/mega/gemm2.c b/zimage/hexagon/mega/gemm2.c
+index 985bf3a..7e8fbad 100644
+--- a/zimage/hexagon/mega/gemm2.c
++++ b/zimage/hexagon/mega/gemm2.c
+@@ -212,6 +212,28 @@ void gemm_run(const uint16_t *A, int M, int K, const uint16_t *W, int N, uint16_
+ 
+ void gemm_run_ex(const uint16_t *A, int M, int K, const uint16_t *W, int N, uint16_t *O, uint8_t *vtcm, const gemm_epi_t *epi) { gemm_run_geo(A, M, K, W, N, O, vtcm, epi, 0); }
+ 
++/* 023: W_UG split-K epilogue. src = [ns][640 tiles] fp16 (gate/up pairs), dst = [ns][320 tiles] fp16.
++   Same arithmetic as mode 6 (k_swiglu_tile + k_scale_tile_hf 0x2000), run after the two partial-K
++   gemm_run_geo calls accumulate into src with mode 7. */
++typedef struct { const uint16_t *src, *tabs; uint16_t *dst; int ns; HVX_Vector *scr; } ugsw_t;
++static void ugsw_fn(void *a, int idx, int n) {
++  ugsw_t *u = (ugsw_t *)a;
++  for (int s = idx; s < u->ns; s += n) {
++    const uint16_t *g = u->src + (size_t)s * 640 * 1024;
++    uint16_t *d = u->dst + (size_t)s * 320 * 1024;
++    for (int c = 0; c < 320; c++) {
++      const uint16_t *gate = g + (size_t)(2 * c) * 1024;
++      uint16_t *out = d + (size_t)c * 1024;
++      k_swiglu_tile(gate, gate + 1024, out, u->tabs, u->scr + 8 * idx);
++      k_scale_tile_hf(out, 0x2000);
++    }
++  }
++}
++void gemm_ug_swiglu(const uint16_t *src, uint16_t *dst, int ns, const uint16_t *tabs, HVX_Vector *scr) {
++  ugsw_t u = {src, tabs, dst, ns, scr};
++  pool_run(ugsw_fn, &u);
++}
++
+ void gemm_dq_var(int v) { g_dq4var = v; }
+ void gemm_dq_tiles(uint8_t *dst, const uint8_t *src, size_t ntiles, int fmt) {
+   cpy_t c = {dst, src, ntiles * 2048, fmt};
+diff --git a/zimage/hexagon/mega/gemm2.h b/zimage/hexagon/mega/gemm2.h
+index 0053398..8302519 100644
+--- a/zimage/hexagon/mega/gemm2.h
++++ b/zimage/hexagon/mega/gemm2.h
+@@ -17,6 +17,8 @@ typedef struct {   /* optional epilogue run by the pool workers on the finished
+ } gemm_epi_t;
+ typedef struct { int lda, ldw, kofs; const uint16_t *A2; int lda2, nk2; } gemm_geo_t;   /* A2: the last nk2 K tiles of every A slab come from a second matrix (LoRA down result), lda2 = tiles per slab row of A2 */   /* tiles per A slab row, tiles per W n-block, first k tile of this (partial) K range */
+ void gemm_run_geo(const uint16_t *A, int M, int K, const uint16_t *W, int N, uint16_t *O, uint8_t *vtcm, const gemm_epi_t *epi, const gemm_geo_t *geo);
++/* 023: Z-Image W_UG split-K epilogue: SiLU(gate)*up from [ns][640 tiles] fp16 into [ns][320 tiles] fp16, scaled by 1/128. */
++void gemm_ug_swiglu(const uint16_t *src, uint16_t *dst, int ns, const uint16_t *tabs, HVX_Vector *scr);
+ void gemm_run_ex(const uint16_t *A, int M, int K, const uint16_t *W, int N, uint16_t *O, uint8_t *vtcm, const gemm_epi_t *epi);
+ void gemm_run(const uint16_t *A, int M, int K, const uint16_t *W, int N, uint16_t *O, uint8_t *vtcm);
+ void gemm_set_q8(int on);   /* weights W are q8 tiles (128 B scales + 1024 B int8, 1152 B per tile) dequantised to fp16 on the way into VTCM */
+diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
+index 4e84d96..0729dd2 100644
+--- a/zimage/zimagerun/zimagerun.cpp
++++ b/zimage/zimagerun/zimagerun.cpp
+@@ -191,6 +191,7 @@ static Layout make_layout(int ntok) {
+     {M_MID, (size_t)ntok * FFN * 2}, {M_ROWS, 4096}, {M_CS, (size_t)ntok * 64 * 4},
+     {M_LQ, ns * 12 * 2048}, {M_LO, ns * 4 * 2048}, {M_LU, ns * 4 * 2048}, {M_LD, ns * 4 * 2048},
+     {M_MOD, 6 * DIM * 4},  // modulation moved off the RPC sequence (qaic marshal limit 0x27)
++    {M_UGACC, (size_t)ntok * 20480 * 2},  // 023: W_UG split-K partial sum (2*FFN fp16)
+   };
+   for (auto &e : ent) { L.meta[e.id] = (int)off; off += up4k(e.b); }
+   L.total = off; return L;
