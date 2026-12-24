@@ -9,10 +9,10 @@ diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
  /* Z-Image kernel tree is generated from this MOSS tree (see backend-patches/hexanima/011):
     cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
 diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
-index 6a8c5c3..851ef33 100644
+index 6a8c5c3..3991ae4 100644
 --- a/zimage/hexagon/mega/blk.c
 +++ b/zimage/hexagon/mega/blk.c
-@@ -308,6 +308,55 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
+@@ -308,6 +308,66 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
        if (HAP_compute_res_hmx_lock(ctx)) { *rc = -2; return 0; }
      }
      if (tr) { *rc = -77; HAP_compute_res_hmx_unlock(ctx); return 0; } }
@@ -22,10 +22,16 @@ index 6a8c5c3..851ef33 100644
 +    extern void hmx8_store(uint8_t *, uint32_t);
 +    extern void hmx8_st_uh21(uint8_t *, uint32_t);
 +    extern void hmx8_st_uh22(uint8_t *, uint32_t);
++#define SYNC(p, n) do { for (char *c_ = (char *)(p); c_ < (char *)(p) + (n); c_ += 32) Q6_dccleaninva_A(c_); } while (0)
++    static int g_probe_done = 0;
++    if (g_probe_done) goto done;
++    g_probe_done = 1;
 +    uint8_t *pa = vt, *pw = vt + 65536, *po = vt + 131072;
 +    float *pr = (float *)(blob + meta[M_MID]);
 +    for (int i = 0; i < 128; i++) pr[i] = 0;
 +    memset(pa, 129, 1024); memset(pw, 129, 1024);   /* q = +1 (offset-binary u = q+128) */
++    for (char *c = (char *)pa; c < (char *)pa + 1024; c += 32) Q6_dccleaninva_A(c);
++    for (char *c = (char *)pw; c < (char *)pw + 1024; c += 32) Q6_dccleaninva_A(c);
 +    /* 1) after.ub with c = 1,4,8,16,32 (K = 32*c int8 elements per hmx8_acc) */
 +    for (int ci = 0; ci < 5; ci++) {
 +      int c = 1 << ci;
@@ -33,6 +39,7 @@ index 6a8c5c3..851ef33 100644
 +      uint64_t t0 = PC();
 +      hmx8_acc(pa, (c << 10) | 0x7C, pw, (c << 10) - 1);
 +      hmx8_store(po, 0);
++      SYNC(po, 4096);
 +      pr[ci] = (float)(PC() - t0);
 +      uint32_t *raw = (uint32_t *)(pr + 16 + ci * 8);
 +      for (int i = 0; i < 8; i++) raw[i] = ((const uint32_t *)po)[i];
@@ -43,11 +50,13 @@ index 6a8c5c3..851ef33 100644
 +      memset(po, 0xEE, 4096); hmx8_clr();
 +      hmx8_acc(pa, (c << 10) | 0x7C, pw, (c << 10) - 1);
 +      hmx8_st_uh21(po, 0);
++      SYNC(po, 4096);
 +      pr[60 + ci] = ((const uint16_t *)po)[0];
 +      pr[70 + ci] = ((const uint16_t *)po)[1];
 +      memset(po, 0xEE, 4096); hmx8_clr();
 +      hmx8_acc(pa, (c << 10) | 0x7C, pw, (c << 10) - 1);
 +      hmx8_st_uh22(po, 0);
++      SYNC(po, 4096);
 +      pr[80 + ci] = ((const uint16_t *)po)[0];
 +      pr[90 + ci] = ((const uint16_t *)po)[1];
 +    }
@@ -63,13 +72,15 @@ index 6a8c5c3..851ef33 100644
 +    for (int i = 0; i < 64; i++) { hmx_clr(); hmx_acc(pa, (32 << 11) | 0x7C, pw, (32 << 11) - 1); }
 +    hmx_store(po, 0);
 +    pr[101] = (float)(PC() - t0) / 64.0f;
++    SYNC(pr, 128 * 4);
++#undef SYNC
 +    goto done;
 +  }
    hmx_clr();
    g_ncb = meta[M_NCB] ? meta[M_NCB] : 120;   /* Z-Image hidden 3840 */
    const int ntok = meta[M_NTOK], ns = ntok / 32;
 diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
-index c622df4..d194540 100644
+index c622df4..6cb0cd2 100644
 --- a/zimage/zimagerun/zimagerun.cpp
 +++ b/zimage/zimagerun/zimagerun.cpp
 @@ -633,6 +633,17 @@ static bool render_step(const std::string &root, int n, const std::string &packd
@@ -83,7 +94,7 @@ index c622df4..d194540 100644
 +    std::vector<f32> pmod(6 * DIM, 0);
 +    int ptimes[32];
 +    if (call_block(pm, g_blk[0], g_blob, pmod.data(), ptimes) == 0) {
-+      sync_clean(g_blob);
++      sync_inval(g_blob);
 +      dump_file("hmx8_probe.bin", g_blob.p + L.meta[M_MID], 128 * 4);
 +    }
 +  }
