@@ -1,12 +1,11 @@
 diff --git a/src/conditioning/conditioner.hpp b/src/conditioning/conditioner.hpp
-index f516dee..83d7b50 100644
+index f516dee..ccc3b6e 100644
 --- a/src/conditioning/conditioner.hpp
 +++ b/src/conditioning/conditioner.hpp
-@@ -18,9 +18,13 @@
+@@ -18,9 +18,12 @@
  #include "model_loader.h"
  #include "json.hpp"
  #include <algorithm>
-+#include <cstdio>
 +#include <cstdlib>
  #include <cstring>
  #include <fstream>
@@ -16,7 +15,7 @@ index f516dee..83d7b50 100644
  
  struct SDCondition {
      sd::Tensor<float> c_crossattn;
-@@ -2358,6 +2362,59 @@ struct LLMEmbedder : public Conditioner {
+@@ -2358,6 +2361,61 @@ struct LLMEmbedder : public Conditioner {
  
      SDCondition get_learned_condition(int n_threads,
                                        const ConditionerParams& conditioner_params) override {
@@ -25,13 +24,15 @@ index f516dee..83d7b50 100644
 +        // depends only on (model version, prompt text), not on seed / resolution / steps, so a
 +        // second render of the same prompt can reuse it verbatim.
 +        std::string te_cache_path;
-+        if (sd_version_is_z_image(version) && conditioner_params.ref_images == nullptr) {
++        if (sd_version_is_z_image(version) &&
++                (conditioner_params.ref_images == nullptr || conditioner_params.ref_images->empty())) {
 +            if (const char *cdir = getenv("NM_DIT_TE_CACHE"); cdir && cdir[0]) {
 +                uint64_t h = 1469598103934665603ULL ^ (uint64_t)version;
 +                for (unsigned char c : conditioner_params.text) { h ^= c; h *= 1099511628211ULL; }
 +                char name[64];
 +                snprintf(name, sizeof name, "zimage_te_v1_%016llx.bin", (unsigned long long)h);
 +                te_cache_path = std::string(cdir) + "/" + name;
++                LOG_INFO("TE cache enabled: %s", te_cache_path.c_str());
 +                FILE *f = fopen(te_cache_path.c_str(), "rb");
 +                if (f) {
 +                    uint32_t magic = 0, ver = 0;
@@ -76,7 +77,7 @@ index f516dee..83d7b50 100644
          std::string prompt;
          std::pair<int, int> prompt_attn_range;
          std::vector<std::string> extra_prompts;
-@@ -3206,6 +3263,41 @@ struct LLMEmbedder : public Conditioner {
+@@ -3206,6 +3264,41 @@ struct LLMEmbedder : public Conditioner {
          result.c_crossattn        = std::move(hidden_states);
          result.extra_c_crossattns = std::move(extra_hidden_states_vec);
          result.c_vector           = std::move(text_mask);
