@@ -1,0 +1,75 @@
+diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
+--- a/moss/hexagon/mega/kern.h
++++ b/moss/hexagon/mega/kern.h
+@@ -1,7 +1,8 @@
+ #pragma once
+ /* 015: Z-Image runner LOWRES is host-side only; no kernel-tree change. */
+ /* 017: Z-Image runner cap_embedder caching (host-side only). */
+ /* 019: Z-Image parallel weight-pack loader (runner host side only). */
+ /* 020: Z-Image W_DN split-K x4 (kernel tree only). */
+ /* 021: Z-Image host-side timing probe (runner host side only). */
++/* 022: Z-Image AdaLN mod precompute on background CPU thread (runner host side only). */
+ /* Z-Image kernel tree is generated from this MOSS tree (see backend-patches/hexanima/011):
+    cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
+diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
+index f10ae5a..3bd3002 100644
+--- a/zimage/zimagerun/zimagerun.cpp
++++ b/zimage/zimagerun/zimagerun.cpp
+@@ -22,6 +22,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cmath>
++#include <atomic>
+ #include <condition_variable>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -433,18 +434,32 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
+     char p[512]; snprintf(p, sizeof p, "%s/dit/blk%02d.bin", g_packdir.c_str(), pk);
+     files.push_back(p);
+   }
++  // 022: AdaLN modulation depends only on t_emb and glue weights, NOT on block outputs.
++  // Precompute all 32 mod vectors on a separate CPU thread (par_for across blocks) so the
++  // ~6.6 ms/block linear(256->15360) overlaps with the DSP invoke instead of serializing
++  // before each block. Bit-identical: same build_mod inputs, just moved off the critical path.
++  std::vector<f32> mods((size_t)blocks.size() * 6 * DIM);
++  std::atomic<bool> mods_ready(false);
++  std::thread mod_th([&] {
++    par_for((int)blocks.size(), [&](int i) {
++      int pk = blocks[i];
++      bool ada = i < (int)use_ada.size() ? use_ada[i] : true;
++      f32 *dst = mods.data() + (size_t)i * 6 * DIM;
++      if (ada) {
++        std::string sw = "adaLN." + std::to_string(pk) + ".weight";
++        std::string sb = "adaLN." + std::to_string(pk) + ".bias";
++        build_mod(&g_glue.get(sw), &g_glue.get(sb), t_emb, dst);
++      } else {
++        build_mod(nullptr, nullptr, t_emb, dst);
++      }
++    });
++    mods_ready.store(true);
++  });
+   stream_files(files, [&](int bi, Buf &w) -> bool {
+-    int pk = blocks[bi];
+     f32 mod[6 * DIM];
+     double tm0 = now();
+-    bool ada = bi < (int)use_ada.size() ? use_ada[bi] : true;
+-    if (ada) {
+-      std::string sw = "adaLN." + std::to_string(pk) + ".weight";
+-      std::string sb = "adaLN." + std::to_string(pk) + ".bias";
+-      build_mod(&g_glue.get(sw), &g_glue.get(sb), t_emb, mod);
+-    } else {
+-      build_mod(nullptr, nullptr, t_emb, mod);
+-    }
++    if (!mods_ready.load()) mod_th.join();   // at most once, main thread only
++    memcpy(mod, mods.data() + (size_t)bi * 6 * DIM, 6 * DIM * sizeof(f32));
+     if (g_hprof) g_hp.mod += now() - tm0;
+     meta[M_FIRST] = bi == 0 ? 1 : 0; meta[M_REL] = bi + 1 == (int)blocks.size() ? 1 : 0;
+     double ts2 = now();
+@@ -501,6 +516,7 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
+     if (!ok) return false;
+     return true;   // CRITICAL: lambda must return true on success, else stream_files stops after block 0
+   });
++  if (mod_th.joinable()) mod_th.join();
+   if (g_hprof) g_hp.blocks += (int)blocks.size();
+   { double t = now(); sync_inval(blob); if (g_hprof) g_hp.inv += now() - t; }
+   { double t = now(); x32_to_rows((const f32 *)(blob.p + L.meta[M_X]), ntok, DIM, rows, ns); if (g_hprof) g_hp.x2r += now() - t; }
