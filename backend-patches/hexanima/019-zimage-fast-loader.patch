@@ -1,0 +1,98 @@
+diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
+index c622df4..40ff31b 100644
+--- a/zimage/zimagerun/zimagerun.cpp
++++ b/zimage/zimagerun/zimagerun.cpp
+@@ -52,6 +52,8 @@ static const int SEQ_MULTI = 32;
+ static const size_t BLK_PACK = 208531456;   // W_TOTAL from blk_meta.h
+ 
+ static int g_cputh = 4;   /* ZIMAGE_CPUTH: host worker threads for embedders (default 4) */
++static int g_loadth = 4;  /* 019: ZIMAGE_LOADTH, parallel readers for one 199 MB block pack */
++static int g_nbuf = 2;    /* 019: ZIMAGE_NBUF, streaming weight buffers (2 or 3) */
+ static int g_lowres = 1;  /* 015: ZIMAGE_LOWRES (1=off, 2=half latent per side -> 4x fewer image tokens) */
+ static float g_lowres_full_sigma = 10.0f;   /* 015: run full resolution when sigma < this (last ~2 of 8 steps) */
+ static float g_lowres_x0_mix = 0.0f;   /* 015: 0 = upsample velocity, 1 = x0 reconstruction, in between = blend */
+@@ -255,15 +257,33 @@ static void make_rope(int H, int W, int nTxt, int nImg, int ntok, int txtPad, f3
+ static remote_handle64 g_h = 0;
+ static Glue g_glue;                 // small model weights, loaded once
+ static std::string g_packdir;       // where dit/blkNN.bin live
+-// ⚠ Only TWO weight buffers, streamed (mossrun's model). Holding all 34 packs (6.8 GB) in
+-// rpcmem made fastrpc_mmap fail after the first block (0x4e). A loader thread reads the next
+-// pack into the free buffer while the DSP runs the current one.
+-static Buf g_blk[2];
++// ⚠ Only TWO (or three, see 019) weight buffers, streamed (mossrun's model). Holding all
++// 34 packs (6.8 GB) in rpcmem made fastrpc_mmap fail after the first block (0x4e). A loader
++// thread reads the next pack into the free buffer while the DSP runs the current one.
++static Buf g_blk[3];
+ static const int NBLOCK = 34;
+ 
++/* 019: one fread() of the 199 MB pack saturates a single CPU at ~3.2 GB/s; with 34 packs
++   per step that is ~2 s of loader time per step that the DSP cannot hide. Parallel pread()
++   on the same page-cached file spreads the copy over g_loadth cores. */
+ static size_t read_into(const std::string &p, uint8_t *dst, size_t sz) {
+-  FILE *f = fopen(p.c_str(), "rb"); if (!f) return 0;
+-  size_t got = fread(dst, 1, sz, f); fclose(f); return got;
++  int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC); if (fd < 0) return 0;
++  const int nt = g_loadth;
++  const size_t chunk = (sz / nt / 4096) * 4096;
++  std::atomic<size_t> total(0);
++  std::vector<std::thread> th;
++  for (int t = 0; t < nt; t++) th.emplace_back([&, t] {
++    size_t off = (size_t)t * chunk, end = (t + 1 == nt) ? sz : off + chunk, got = 0;
++    while (off < end) {
++      ssize_t n = pread(fd, dst + off, end - off, (off_t)off);
++      if (n <= 0) break;
++      off += (size_t)n; got += (size_t)n;
++    }
++    total += got;
++  });
++  for (auto &x : th) x.join();
++  close(fd);
++  return total.load();
+ }
+ 
+ // Stream `files` through two buffers; call use(i, buf) for each while it is mapped.
+@@ -273,9 +293,11 @@ static bool stream_files(const std::vector<std::string> &files,
+   std::atomic<bool> fail(false); const int n = (int)files.size();
+   std::thread loader([&] {
+     for (int i = 0; i < n; i++) {
+-      { std::unique_lock<std::mutex> lk(mu); cv.wait(lk, [&] { return freed >= i - 2; }); }
+-      Buf &b = g_blk[i & 1];
++      { std::unique_lock<std::mutex> lk(mu); cv.wait(lk, [&] { return freed >= i - g_nbuf; }); }
++      Buf &b = g_blk[i % g_nbuf];
++      double tl = now();
+       size_t got = read_into(files[i], b.p, b.sz);
++      if (g_prof) fprintf(stderr, "ZLOAD i=%d th=%d %.1fms %zuMB\n", i, g_loadth, (now() - tl) * 1e3, b.sz >> 20);
+       if (got != b.sz) { fprintf(stderr, "cannot read %s\n", files[i].c_str()); fail = true; }
+       else sync_clean(b);
+       { std::lock_guard<std::mutex> lk(mu); ready = i; } cv.notify_all();
+@@ -286,7 +308,7 @@ static bool stream_files(const std::vector<std::string> &files,
+   for (int i = 0; i < n && ok; i++) {
+     { std::unique_lock<std::mutex> lk(mu); cv.wait(lk, [&] { return ready >= i || fail.load(); }); }
+     if (fail) { ok = false; break; }
+-    if (!use(i, g_blk[i & 1])) ok = false;
++    if (!use(i, g_blk[i % g_nbuf])) ok = false;
+     { std::lock_guard<std::mutex> lk(mu); freed = i; } cv.notify_all();
+   }
+   { std::lock_guard<std::mutex> lk(mu); freed = 1 << 30; } cv.notify_all(); loader.join();
+@@ -587,9 +609,9 @@ static bool render_step(const std::string &root, int n, const std::string &packd
+   int ntokMax = std::max(ntok, std::max(nTxt + nTxtPad, nImgPadded));
+   Layout L = make_layout(ntokMax);
+   if (!g_blk[0].p) {
+-    g_blk[0] = make_buf(BLK_PACK);
+-    g_blk[1] = make_buf(BLK_PACK);
+-    if (!g_blk[0].p || !g_blk[1].p) { fprintf(stderr, "rpcmem alloc blk buffers failed\n"); return false; }
++    bool okbuf = true;
++    for (int i = 0; i < g_nbuf; i++) { g_blk[i] = make_buf(BLK_PACK); if (!g_blk[i].p) okbuf = false; }
++    if (!okbuf) { fprintf(stderr, "rpcmem alloc blk buffers failed\n"); return false; }
+     g_packdir = packdir;
+   }
+   // ⚠ Create the pinned activation blob ONCE. Re-making it every step leaked one
+@@ -714,6 +736,8 @@ int main(int argc, char **argv) {
+   { const char *v; if ((v = getenv("ZIMAGE_NW"))) { g_nw = atoi(v); if (g_nw < 1) g_nw = 1; if (g_nw > 5) g_nw = 5; } }
+   { const char *v; if ((v = getenv("ZIMAGE_CPUTH"))) { g_cputh = atoi(v); if (g_cputh < 1) g_cputh = 1; if (g_cputh > 8) g_cputh = 8; } }
+   { const char *v; g_prof = (v = getenv("ZIMAGE_PROF")) && atoi(v) > 0; }
++  { const char *v; if ((v = getenv("ZIMAGE_LOADTH"))) { g_loadth = atoi(v); if (g_loadth < 1) g_loadth = 1; if (g_loadth > 8) g_loadth = 8; } }
++  { const char *v; if ((v = getenv("ZIMAGE_NBUF"))) { g_nbuf = atoi(v); if (g_nbuf < 2) g_nbuf = 2; if (g_nbuf > 3) g_nbuf = 3; } }
+   { const char *v; if ((v = getenv("ZIMAGE_LOWRES"))) { g_lowres = atoi(v); if (g_lowres < 1) g_lowres = 1; if (g_lowres > 4) g_lowres = 4; } }
+   { const char *v; if ((v = getenv("ZIMAGE_LOWRES_FULL_SIGMA"))) g_lowres_full_sigma = atof(v); }
+   { const char *v; if ((v = getenv("ZIMAGE_LOWRES_X0_MIX"))) { g_lowres_x0_mix = atof(v); if (g_lowres_x0_mix < 0) g_lowres_x0_mix = 0; if (g_lowres_x0_mix > 1) g_lowres_x0_mix = 1; } }
