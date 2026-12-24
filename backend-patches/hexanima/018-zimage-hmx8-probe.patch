@@ -1,0 +1,92 @@
+diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
+--- a/moss/hexagon/mega/kern.h
++++ b/moss/hexagon/mega/kern.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ /* 015: Z-Image runner LOWRES is host-side only; no kernel-tree change. */
+ /* 017: Z-Image runner cap_embedder caching (host-side only). */
++/* 018: Z-Image INT8 HMX (W8A8) PoC probe (mode 99, opt-in). */
+ /* Z-Image kernel tree is generated from this MOSS tree (see backend-patches/hexanima/011):
+    cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
+diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
+index 6a8c5c3..e800239 100644
+--- a/zimage/hexagon/mega/blk.c
++++ b/zimage/hexagon/mega/blk.c
+@@ -308,6 +308,55 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
+       if (HAP_compute_res_hmx_lock(ctx)) { *rc = -2; return 0; }
+     }
+     if (tr) { *rc = -77; HAP_compute_res_hmx_unlock(ctx); return 0; } }
++  if (meta[M_MODE] == 99) {   /* 018: v69 INT8 HMX (W8A8) PoC: tile semantics + throughput */
++    extern void hmx8_clr(void);
++    extern void hmx8_acc(uint8_t *, uint32_t, uint8_t *, uint32_t);
++    extern void hmx8_store(uint8_t *, uint32_t);
++    extern void hmx8_st_uh21(uint8_t *, uint32_t);
++    extern void hmx8_st_uh22(uint8_t *, uint32_t);
++    uint8_t *pa = vt, *pw = vt + 65536, *po = vt + 131072;
++    float *pr = (float *)BUF(M_MID);
++    for (int i = 0; i < 128; i++) pr[i] = 0;
++    memset(pa, 129, 1024); memset(pw, 129, 1024);   /* q = +1 (offset-binary u = q+128) */
++    /* 1) after.ub with c = 1,4,8,16,32 (K = 32*c int8 elements per hmx8_acc) */
++    for (int ci = 0; ci < 5; ci++) {
++      int c = 1 << ci;
++      memset(po, 0xEE, 4096); hmx8_clr();
++      uint64_t t0 = PC();
++      hmx8_acc(pa, (c << 10) | 0x7C, pw, (c << 10) - 1);
++      hmx8_store(po, 0);
++      pr[ci] = (float)(PC() - t0);
++      uint32_t *raw = (uint32_t *)(pr + 16 + ci * 8);
++      for (int i = 0; i < 8; i++) raw[i] = ((const uint32_t *)po)[i];
++    }
++    /* 2) after.uh = acc:2x1 / acc:2x2 with c = 1,4,8,16,32 */
++    for (int ci = 0; ci < 5; ci++) {
++      int c = 1 << ci;
++      memset(po, 0xEE, 4096); hmx8_clr();
++      hmx8_acc(pa, (c << 10) | 0x7C, pw, (c << 10) - 1);
++      hmx8_st_uh21(po, 0);
++      pr[60 + ci] = ((const uint16_t *)po)[0];
++      pr[70 + ci] = ((const uint16_t *)po)[1];
++      memset(po, 0xEE, 4096); hmx8_clr();
++      hmx8_acc(pa, (c << 10) | 0x7C, pw, (c << 10) - 1);
++      hmx8_st_uh22(po, 0);
++      pr[80 + ci] = ((const uint16_t *)po)[0];
++      pr[90 + ci] = ((const uint16_t *)po)[1];
++    }
++    /* 3) throughput: 64 reps of c=32 (K=1024), int8 vs fp16 */
++    uint64_t t0 = PC();
++    for (int i = 0; i < 64; i++) { hmx8_clr(); hmx8_acc(pa, (32 << 10) | 0x7C, pw, (32 << 10) - 1); }
++    hmx8_store(po, 0);
++    pr[100] = (float)(PC() - t0) / 64.0f;
++    uint16_t one = 0x3C00;   /* fp16 1.0 */
++    for (int i = 0; i < 2048; i++) ((uint16_t *)pa)[i] = one;
++    for (int i = 0; i < 2048; i++) ((uint16_t *)pw)[i] = one;
++    t0 = PC();
++    for (int i = 0; i < 64; i++) { hmx_clr(); hmx_acc(pa, (32 << 11) | 0x7C, pw, (32 << 11) - 1); }
++    hmx_store(po, 0);
++    pr[101] = (float)(PC() - t0) / 64.0f;
++    goto done;
++  }
+   hmx_clr();
+   g_ncb = meta[M_NCB] ? meta[M_NCB] : 120;   /* Z-Image hidden 3840 */
+   const int ntok = meta[M_NTOK], ns = ntok / 32;
+diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
+index c622df4..d194540 100644
+--- a/zimage/zimagerun/zimagerun.cpp
++++ b/zimage/zimagerun/zimagerun.cpp
+@@ -633,6 +633,17 @@ static bool render_step(const std::string &root, int n, const std::string &packd
+   dump_file("cos.bin", cosT, (size_t)(ntok / 32) * 2048 * 4);
+   dump_file("sin.bin", sinT, (size_t)(ntok / 32) * 2048 * 4);
+   sync_clean(blob);
++  if (const char *hp = getenv("ZIMAGE_HMX8_PROBE"); hp && atoi(hp) > 0) {
++    int pm[M_NMETA]; memset(pm, 0, sizeof pm);
++    pm[M_MODE] = 99; pm[M_FIRST] = 1; pm[M_NW] = g_nw; pm[M_NCB] = 120;
++    pm[M_MID] = (int)L.meta[M_MID]; pm[M_MOD] = (int)L.meta[M_MOD];
++    std::vector<f32> pmod(6 * DIM, 0);
++    int ptimes[32];
++    if (call_block(pm, g_blk[0], g_blob, pmod.data(), ptimes) == 0) {
++      sync_clean(g_blob);
++      dump_file("hmx8_probe.bin", g_blob.p + L.meta[M_MID], 128 * 4);
++    }
++  }
+   {
+     std::vector<int> bl; std::vector<bool> ad;
+     for (int i = 0; i < 30; i++) { bl.push_back(i); ad.push_back(true); }
