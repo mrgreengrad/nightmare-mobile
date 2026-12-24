@@ -13,3 +13,4 @@
 015-zimage-lowres.patch
 017-zimage-cap-cache.patch
 019-zimage-fast-loader.patch
+020-zimage-dn-splitk4.patch
