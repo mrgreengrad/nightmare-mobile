@@ -1,3 +1,13 @@
+diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
+--- a/moss/hexagon/mega/kern.h
++++ b/moss/hexagon/mega/kern.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ /* 015: Z-Image runner LOWRES is host-side only; no kernel-tree change. */
+ /* 017: Z-Image runner cap_embedder caching (host-side only). */
++/* 019: Z-Image parallel weight-pack loader (runner host side only). */
+ /* Z-Image kernel tree is generated from this MOSS tree (see backend-patches/hexanima/011):
+    cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
 diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 index c622df4..40ff31b 100644
 --- a/zimage/zimagerun/zimagerun.cpp
