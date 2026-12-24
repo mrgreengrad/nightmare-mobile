@@ -9,7 +9,7 @@ diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
  /* Z-Image kernel tree is generated from this MOSS tree (see backend-patches/hexanima/011):
     cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
 diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
-index 6a8c5c3..e800239 100644
+index 6a8c5c3..851ef33 100644
 --- a/zimage/hexagon/mega/blk.c
 +++ b/zimage/hexagon/mega/blk.c
 @@ -308,6 +308,55 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
@@ -23,7 +23,7 @@ index 6a8c5c3..e800239 100644
 +    extern void hmx8_st_uh21(uint8_t *, uint32_t);
 +    extern void hmx8_st_uh22(uint8_t *, uint32_t);
 +    uint8_t *pa = vt, *pw = vt + 65536, *po = vt + 131072;
-+    float *pr = (float *)BUF(M_MID);
++    float *pr = (float *)(blob + meta[M_MID]);
 +    for (int i = 0; i < 128; i++) pr[i] = 0;
 +    memset(pa, 129, 1024); memset(pw, 129, 1024);   /* q = +1 (offset-binary u = q+128) */
 +    /* 1) after.ub with c = 1,4,8,16,32 (K = 32*c int8 elements per hmx8_acc) */
