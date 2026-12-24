@@ -12,7 +12,7 @@ diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
  /* Z-Image kernel tree is generated from this MOSS tree (see backend-patches/hexanima/011):
     cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
 diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
-index f10ae5a..3bd3002 100644
+index f10ae5a..4e84d96 100644
 --- a/zimage/zimagerun/zimagerun.cpp
 +++ b/zimage/zimagerun/zimagerun.cpp
 @@ -22,6 +22,7 @@
@@ -23,7 +23,7 @@ index f10ae5a..3bd3002 100644
  #include <condition_variable>
  #include <cstdio>
  #include <cstdlib>
-@@ -433,18 +434,32 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
+@@ -433,18 +434,33 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
      char p[512]; snprintf(p, sizeof p, "%s/dit/blk%02d.bin", g_packdir.c_str(), pk);
      files.push_back(p);
    }
@@ -49,7 +49,7 @@ index f10ae5a..3bd3002 100644
 +    mods_ready.store(true);
 +  });
    stream_files(files, [&](int bi, Buf &w) -> bool {
--    int pk = blocks[bi];
+     int pk = blocks[bi];
      f32 mod[6 * DIM];
      double tm0 = now();
 -    bool ada = bi < (int)use_ada.size() ? use_ada[bi] : true;
@@ -65,7 +65,7 @@ index f10ae5a..3bd3002 100644
      if (g_hprof) g_hp.mod += now() - tm0;
      meta[M_FIRST] = bi == 0 ? 1 : 0; meta[M_REL] = bi + 1 == (int)blocks.size() ? 1 : 0;
      double ts2 = now();
-@@ -501,6 +516,7 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
+@@ -501,6 +517,7 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
      if (!ok) return false;
      return true;   // CRITICAL: lambda must return true on success, else stream_files stops after block 0
    });
