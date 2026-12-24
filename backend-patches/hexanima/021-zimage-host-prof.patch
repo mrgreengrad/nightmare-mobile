@@ -1,0 +1,127 @@
+diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
+--- a/moss/hexagon/mega/kern.h
++++ b/moss/hexagon/mega/kern.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ /* 015: Z-Image runner LOWRES is host-side only; no kernel-tree change. */
+ /* 017: Z-Image runner cap_embedder caching (host-side only). */
+ /* 019: Z-Image parallel weight-pack loader (runner host side only). */
+ /* 020: Z-Image W_DN split-K x4 (kernel tree only). */
++/* 021: Z-Image host-side timing probe (runner host side only). */
+ /* Z-Image kernel tree is generated from this MOSS tree (see backend-patches/hexanima/011):
+    cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
+diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
+index 40ff31b..f10ae5a 100644
+--- a/zimage/zimagerun/zimagerun.cpp
++++ b/zimage/zimagerun/zimagerun.cpp
+@@ -170,6 +170,9 @@ static int g_dump_step_n = 0;   // ZIMAGE_DUMP_STEP: which step to dump (default
+ static bool g_log_steps = false;  // ZIMAGE_LOG_BLOCKS: per-block x_rms
+ static int g_nw = 3;              // ZIMAGE_NW: HMX pool workers (1..5, default 3)
+ static bool g_prof = false;       // ZIMAGE_PROF: per-block / per-stage timings
++static bool g_hprof = false;      // 021: ZIMAGE_HPROF, host-side timing breakdown (opt-in)
++struct HProf { double mod = 0, blob_sync = 0, blob_sync2 = 0, map = 0, invoke = 0, inv = 0, load = 0, wsync = 0, wait = 0, r2x = 0, x2r = 0; int blocks = 0; };
++static HProf g_hp;                // each field written by one thread only (loader vs main)
+ static void dump_file(const char *name, const void *p, size_t n) {
+   if (!g_dump_step) return;
+   FILE *f = fopen((g_dump + "/" + name).c_str(), "wb");
+@@ -297,16 +300,20 @@ static bool stream_files(const std::vector<std::string> &files,
+       Buf &b = g_blk[i % g_nbuf];
+       double tl = now();
+       size_t got = read_into(files[i], b.p, b.sz);
+-      if (g_prof) fprintf(stderr, "ZLOAD i=%d th=%d %.1fms %zuMB\n", i, g_loadth, (now() - tl) * 1e3, b.sz >> 20);
++      double tl_end = now();
++      if (g_hprof) g_hp.load += tl_end - tl;
++      if (g_prof) fprintf(stderr, "ZLOAD i=%d th=%d %.1fms %zuMB\n", i, g_loadth, (tl_end - tl) * 1e3, b.sz >> 20);
+       if (got != b.sz) { fprintf(stderr, "cannot read %s\n", files[i].c_str()); fail = true; }
+-      else sync_clean(b);
++      else { double ts = now(); sync_clean(b); if (g_hprof) g_hp.wsync += now() - ts; }
+       { std::lock_guard<std::mutex> lk(mu); ready = i; } cv.notify_all();
+       if (fail) break;
+     }
+   });
+   bool ok = true;
+   for (int i = 0; i < n && ok; i++) {
++    double tw = now();
+     { std::unique_lock<std::mutex> lk(mu); cv.wait(lk, [&] { return ready >= i || fail.load(); }); }
++    if (g_hprof) g_hp.wait += now() - tw;
+     if (fail) { ok = false; break; }
+     if (!use(i, g_blk[i % g_nbuf])) ok = false;
+     { std::lock_guard<std::mutex> lk(mu); freed = i; } cv.notify_all();
+@@ -317,13 +324,19 @@ static bool stream_files(const std::vector<std::string> &files,
+ 
+ static int call_block(int *meta, Buf &w, Buf &blob, const f32 *mod, int *times_out) {
+   int times[32], rc = 0; memset(times, 0, sizeof times);
++  double tm = now();
+   if (!map_buf(w)) return -1;
++  if (g_hprof) g_hp.map += now() - tm;
+   // ⚠ Modulation goes through the blob (M_MOD), not the RPC sequence — 92160 B
+   // exceeds the qaic marshal limit and mega_block returned 0x27. Write it into
+   // the blob and keep the DSP cache coherent (host -> DSP) before the invoke.
+   memcpy(blob.p + meta[M_MOD], mod, 6 * DIM * 4);
++  double tbs = now();
+   sync_clean(blob);
++  if (g_hprof) g_hp.blob_sync += now() - tbs;
++  double ti = now();
+   int r = mega_block(g_h, meta, M_NMETA, w.fd, blob.fd, nullptr, 0, times, 32, &rc);
++  if (g_hprof) g_hp.invoke += now() - ti;
+   if (r || rc) { fprintf(stderr, "mega_block r=0x%x rc=%d errno=%d\n", r, rc, errno); return -1; }
+   if (times_out) memcpy(times_out, times, sizeof times);
+   return 0;
+@@ -413,7 +426,8 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
+   int meta[M_NMETA]; for (int i = 0; i < M_NMETA; i++) meta[i] = L.meta[i];
+   meta[M_NW] = g_nw; meta[M_NCB] = 120; meta[M_MODE] = 1;   // nolora
+   meta[M_NTOK] = ntok; meta[M_NVALID] = ntok;
+-  rows_to_x32(rows, ntok, DIM, (f32 *)(blob.p + L.meta[M_X]), ns);
++  double t_start = now();
++  { double t = now(); rows_to_x32(rows, ntok, DIM, (f32 *)(blob.p + L.meta[M_X]), ns); if (g_hprof) g_hp.r2x += now() - t; }
+   std::vector<std::string> files;
+   for (int pk : blocks) {
+     char p[512]; snprintf(p, sizeof p, "%s/dit/blk%02d.bin", g_packdir.c_str(), pk);
+@@ -422,6 +436,7 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
+   stream_files(files, [&](int bi, Buf &w) -> bool {
+     int pk = blocks[bi];
+     f32 mod[6 * DIM];
++    double tm0 = now();
+     bool ada = bi < (int)use_ada.size() ? use_ada[bi] : true;
+     if (ada) {
+       std::string sw = "adaLN." + std::to_string(pk) + ".weight";
+@@ -430,8 +445,11 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
+     } else {
+       build_mod(nullptr, nullptr, t_emb, mod);
+     }
++    if (g_hprof) g_hp.mod += now() - tm0;
+     meta[M_FIRST] = bi == 0 ? 1 : 0; meta[M_REL] = bi + 1 == (int)blocks.size() ? 1 : 0;
++    double ts2 = now();
+     sync_clean(blob);
++    if (g_hprof) g_hp.blob_sync2 += now() - ts2;
+     // CRITICAL: call_block returns 0 on SUCCESS, -1 on failure. Must compare ==0.
+     // (The old `if (!call_block())` dump branch was correct; this refactor broke it,
+     // causing every run_blocks to stop after the first block -> 29 layers skipped.)
+@@ -483,8 +501,17 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
+     if (!ok) return false;
+     return true;   // CRITICAL: lambda must return true on success, else stream_files stops after block 0
+   });
+-  sync_inval(blob);
+-  x32_to_rows((const f32 *)(blob.p + L.meta[M_X]), ntok, DIM, rows, ns);
++  if (g_hprof) g_hp.blocks += (int)blocks.size();
++  { double t = now(); sync_inval(blob); if (g_hprof) g_hp.inv += now() - t; }
++  { double t = now(); x32_to_rows((const f32 *)(blob.p + L.meta[M_X]), ntok, DIM, rows, ns); if (g_hprof) g_hp.x2r += now() - t; }
++  if (g_hprof) {
++    fprintf(stderr, "ZHPR ntok=%d wall=%.1fms mod=%.1f blob_sync=%.1f blob_sync2=%.1f map=%.1f invoke=%.1f inv=%.1f load=%.1f wsync=%.1f wait=%.1f r2x=%.1f x2r=%.1f blocks=%d\n",
++            ntok, (now() - t_start) * 1e3, g_hp.mod * 1e3, g_hp.blob_sync * 1e3, g_hp.blob_sync2 * 1e3,
++            g_hp.map * 1e3, g_hp.invoke * 1e3, g_hp.inv * 1e3, g_hp.load * 1e3, g_hp.wsync * 1e3,
++            g_hp.wait * 1e3, g_hp.r2x * 1e3, g_hp.x2r * 1e3, g_hp.blocks);
++    fflush(stderr);
++    g_hp = HProf();
++  }
+ }
+ 
+ static bool render_step(const std::string &root, int n, const std::string &packdir) {
+@@ -736,6 +763,7 @@ int main(int argc, char **argv) {
+   { const char *v; if ((v = getenv("ZIMAGE_NW"))) { g_nw = atoi(v); if (g_nw < 1) g_nw = 1; if (g_nw > 5) g_nw = 5; } }
+   { const char *v; if ((v = getenv("ZIMAGE_CPUTH"))) { g_cputh = atoi(v); if (g_cputh < 1) g_cputh = 1; if (g_cputh > 8) g_cputh = 8; } }
+   { const char *v; g_prof = (v = getenv("ZIMAGE_PROF")) && atoi(v) > 0; }
++  { const char *v; g_hprof = (v = getenv("ZIMAGE_HPROF")) && atoi(v) > 0; }
+   { const char *v; if ((v = getenv("ZIMAGE_LOADTH"))) { g_loadth = atoi(v); if (g_loadth < 1) g_loadth = 1; if (g_loadth > 8) g_loadth = 8; } }
+   { const char *v; if ((v = getenv("ZIMAGE_NBUF"))) { g_nbuf = atoi(v); if (g_nbuf < 2) g_nbuf = 2; if (g_nbuf > 3) g_nbuf = 3; } }
+   { const char *v; if ((v = getenv("ZIMAGE_LOWRES"))) { g_lowres = atoi(v); if (g_lowres < 1) g_lowres = 1; if (g_lowres > 4) g_lowres = 4; } }
