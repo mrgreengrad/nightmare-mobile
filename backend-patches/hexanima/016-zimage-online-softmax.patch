@@ -1,0 +1,139 @@
+diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
+--- a/moss/hexagon/mega/kern.h
++++ b/moss/hexagon/mega/kern.h
+@@ -1,4 +1,5 @@
+ #pragma once
+ /* 015: Z-Image runner LOWRES is host-side only; no kernel-tree change. */
++/* 016: Z-Image single-pass online softmax (blk.c / kern.c only). */
+ /* Z-Image kernel tree is generated from this MOSS tree (see backend-patches/hexanima/011):
+    cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
+diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
+index 6a8c5c3..ec30b98 100644
+--- a/zimage/hexagon/mega/blk.c
++++ b/zimage/hexagon/mega/blk.c
+@@ -78,6 +78,9 @@ static void p_cq_flush(void *a, int idx, int n) { cl_t *p = (cl_t *)a; for (int
+ typedef struct { const u16 *S; u16 *P; int nkc; HVX_Vector *mx; const HVX_Vector *km; } rm_t;
+ static void p_rowmax(void *a, int i, int n) { rm_t *p = (rm_t *)a; k_rowmax_chunk(p->S, p->nkc, i * 16 / n, (i + 1) * 16 / n, p->km, p->mx); }
+ static void p_smfix(void *a, int i, int n) { rm_t *p = (rm_t *)a; k_softmax_fixed(p->S, p->P, p->nkc, g_et, g_scr + 8 * i, i * 16 / n, (i + 1) * 16 / n, p->km, p->mx); }
++/* 016: single-pass online softmax prep (local max + Oacc rescale + P) */
++typedef struct { const u16 *S; u16 *P; int nkc; HVX_Vector *mx, *Oacc; const HVX_Vector *km; } on_t;
++static void p_online(void *a, int i, int n) { on_t *p = (on_t *)a; k_online_prep(p->S, p->P, p->nkc, g_et, g_scr + 8 * i, i * 16 / n, (i + 1) * 16 / n, p->km, p->mx, p->Oacc, 5); }
+ static size_t attn_plain_bytes(int nq, int nkb) { return ((size_t)13 * nkb + (size_t)4 * nq + 5) * 2048; }
+ static int g_force_c = 0, g_force_q = 0;   /* test overrides of C / QB (0 = automatic) */
+ static uint64_t g_acc[8];
+@@ -116,35 +119,30 @@ static void attn_chunked(const u16 *q, const u16 *k, const u16 *v, u16 *o, int n
+       cl_t cl = {k, v, q, o, KTc, Vc, Qb, 0, 0, C, h, 0, s0, nqb};
+       { uint64_t cq = PC(); pool_run(p_cq_load, &cl); g_acc[0] += PC() - cq; }
+       for (int i = 0; i < nqb * 16; i++) MX[i] = neginf;
+-      for (int pass = 0; pass < 2; pass++) {
+-        uint64_t cp = PC();
+-        for (int c0 = 0; c0 < nkb; c0 += C) {
+-          const int nkc = nkb - c0 < C ? nkb - c0 : C;
+-          cl.kb0 = c0; cl.nkc = nkc; cl.withV = pass; pool_run(p_cl_load, &cl);
+-          for (int s = 0; s <= nqb; s++) {
+-            const int b = s & 1; rm_t rm = {Sb[b], Pb[b], nkc, MX + (size_t)s * 16, km8};
+-            rm_t pr = {Sb[(s - 1) & 1], 0, nkc, MX + (size_t)(s > 0 ? s - 1 : 0) * 16, km8};
+-            if (pass == 0) {
+-              if (s > 0) pool_start(p_rowmax, &pr);
+-              if (s < nqb) for (int nb = 0; nb < nkc; nb++) { hmx_acc((uint8_t *)(Qb + (size_t)s * hdt * T16), (hdt << 11) | 0x7C, (uint8_t *)(KTc + (size_t)nb * hdt * T16), (hdt << 11) - 1); hmx_store((uint8_t *)(Sb[b] + (size_t)nb * T16), 0); }
+-              if (s > 0) pool_wait();
+-            } else {
+-              if (s < nqb) for (int nb = 0; nb < nkc; nb++) { hmx_acc((uint8_t *)(Qb + (size_t)s * hdt * T16), (hdt << 11) | 0x7C, (uint8_t *)(KTc + (size_t)nb * hdt * T16), (hdt << 11) - 1); hmx_store((uint8_t *)(Sb[b] + (size_t)nb * T16), 0); }
+-              if (s < nqb) pool_start(p_smfix, &rm);
+-              if (s > 0) {   /* P*V for slab s-1 while the workers run the softmax of slab s */
+-                const u16 *P = Pb[(s - 1) & 1];
+-                for (int j = 0; j < hdt + 1; j++) {
+-                  for (int k0 = 0; k0 < nkc; k0 += 32) { int cc = nkc - k0 < 32 ? nkc - k0 : 32; hmx_acc((uint8_t *)(P + (size_t)k0 * T16), (cc << 11) | 0x7C, (uint8_t *)(Vc + ((size_t)j * C + k0) * T16), (cc << 11) - 1); }
+-                  hmx_store((uint8_t *)(Ob + (size_t)j * T16), 0);
+-                  k_acc_tile(Oacc + ((size_t)(s - 1) * (hdt + 1) + j) * 32, Ob + (size_t)j * T16, c0 == 0);
+-                }
+-              }
+-              if (s < nqb) pool_wait();
++      memset(Oacc, 0, (size_t)QB * (hdt + 1) * 32 * sizeof(HVX_Vector));
++      uint64_t cp = PC();
++      for (int c0 = 0; c0 < nkb; c0 += C) {
++        const int nkc = nkb - c0 < C ? nkb - c0 : C;
++        cl.kb0 = c0; cl.nkc = nkc; cl.withV = 1; pool_run(p_cl_load, &cl);
++        for (int s = 0; s <= nqb; s++) {
++          const int b = s & 1;
++          if (s < nqb) {
++            for (int nb = 0; nb < nkc; nb++) { hmx_acc((uint8_t *)(Qb + (size_t)s * hdt * T16), (hdt << 11) | 0x7C, (uint8_t *)(KTc + (size_t)nb * hdt * T16), (hdt << 11) - 1); hmx_store((uint8_t *)(Sb[b] + (size_t)nb * T16), 0); }
++            on_t on = {Sb[b], Pb[b], nkc, MX + (size_t)s * 16, Oacc + (size_t)s * (hdt + 1) * 32, km8};
++            pool_start(p_online, &on);
++          }
++          if (s > 0) {   /* P*V for slab s-1 while workers run online softmax for slab s */
++            const u16 *P = Pb[(s - 1) & 1];
++            for (int j = 0; j < hdt + 1; j++) {
++              for (int k0 = 0; k0 < nkc; k0 += 32) { int cc = nkc - k0 < 32 ? nkc - k0 : 32; hmx_acc((uint8_t *)(P + (size_t)k0 * T16), (cc << 11) | 0x7C, (uint8_t *)(Vc + ((size_t)j * C + k0) * T16), (cc << 11) - 1); }
++              hmx_store((uint8_t *)(Ob + (size_t)j * T16), 0);
++              k_acc_tile(Oacc + ((size_t)(s - 1) * (hdt + 1) + j) * 32, Ob + (size_t)j * T16, 0);
+             }
+           }
++          if (s < nqb) pool_wait();
+         }
+-        g_acc[1 + pass] += PC() - cp;
+       }
++      g_acc[1] += PC() - cp;
+       for (int s = 0; s < nqb; s++) k_final_acc(Qb + (size_t)s * hdt * T16, Oacc + (size_t)s * (hdt + 1) * 32, hdt);
+       { uint64_t cf = PC(); pool_run(p_cq_flush, &cl); g_acc[3] += PC() - cf; }
+     }
+diff --git a/zimage/hexagon/mega/kern.c b/zimage/hexagon/mega/kern.c
+index 7851bf2..5844468 100644
+--- a/zimage/hexagon/mega/kern.c
++++ b/zimage/hexagon/mega/kern.c
+@@ -664,3 +664,43 @@ void k_final_acc(uint16_t *O, const HVX_Vector *acc, int nt) {
+       v[t * 16 + p] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(MULSF(acc[t * 32 + 2 * p + 1], rb), MULSF(acc[t * 32 + 2 * p], ra)));
+   }
+ }
++/* 016: single-pass online softmax for one query slab and one K chunk.
++   S = [nkc][16] hvx vectors; mx[16] holds the running max (fp16 broadcast across the vector).
++   Rescales the fp32 Oaccumulators by exp(old_mx - new_mx), updates mx, and writes P = exp(S - new_mx)
++   through the same exp table g_et as k_softmax_fixed. */
++void k_online_prep(const uint16_t *S, uint16_t *P, int nkc, const uint16_t *et,
++                   HVX_Vector *scratch, int p0, int p1, const HVX_Vector *kmask,
++                   HVX_Vector *mx, HVX_Vector *Oacc, int nt) {
++  const HVX_Vector *sv = (const HVX_Vector *)S; HVX_Vector *pv = (HVX_Vector *)P;
++  const HVX_Vector mask = Q6_Vh_vsplat_R(0x7FFF);
++  const HVX_Vector neginf = Q6_Vh_vsplat_R(0xFBFF);
++  for (int p = p0; p < p1; p++) {
++    if (kmask) { HVX_Vector *lv = (HVX_Vector *)&sv[(size_t)(nkc - 1) * 16 + p]; const HVX_Vector km_ = kmask[0]; *lv = Q6_V_vor_VV(Q6_V_vand_VV(*lv, Q6_V_vnot_V(km_)), Q6_V_vand_VV(neginf, km_)); }
++    HVX_Vector m = sv[p];
++    for (int cb = 1; cb < nkc; cb++) m = Q6_Vhf_vmax_VhfVhf(m, sv[cb * 16 + p]);
++    for (int r = 64; r >= 4; r >>= 1) m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, r));
++    const HVX_Vector m_old = mx[p], m_new = Q6_Vhf_vmax_VhfVhf(m_old, m);
++    const HVX_Vector dd = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(m_old, m_new));
++    const HVX_Vector alpha = gather_tab(et, Q6_Vh_vasl_VhR(Q6_V_vand_VV(dd, mask), 1), scratch);
++    mx[p] = m_new;
++    const HVX_VectorPair aw = widen_hf(alpha);
++    const HVX_Vector alo = QF2SF(Q6_V_lo_W(aw)), ahi = QF2SF(Q6_V_hi_W(aw));
++    for (int t = 0; t < nt; t++) {
++      HVX_Vector *oa = Oacc + (size_t)t * 32 + p * 2;
++      oa[0] = QF2SF(MULSF(oa[0], alo));
++      oa[1] = QF2SF(MULSF(oa[1], ahi));
++    }
++    int cb = 0;
++    for (; cb + 8 <= nkc; cb += 8) {
++      for (int u = 0; u < 8; u++) {
++        const HVX_Vector d = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(sv[(cb + u) * 16 + p], m_new));
++        Q6_vgather_ARMVh(scratch + u, (uint32_t)et, TAB_BYTES - 1, Q6_Vh_vasl_VhR(Q6_V_vand_VV(d, mask), 1));
++      }
++      for (int u = 0; u < 8; u++) pv[(cb + u) * 16 + p] = scratch[u];
++    }
++    for (; cb < nkc; cb++) {
++      const HVX_Vector d = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(sv[cb * 16 + p], m_new));
++      pv[cb * 16 + p] = gather_tab(et, Q6_Vh_vasl_VhR(Q6_V_vand_VV(d, mask), 1), scratch);
++    }
++  }
++}
+diff --git a/zimage/hexagon/mega/kern.h b/zimage/hexagon/mega/kern.h
+index caa9569..782bfe3 100644
+--- a/zimage/hexagon/mega/kern.h
++++ b/zimage/hexagon/mega/kern.h
+@@ -58,3 +58,7 @@ void k_rowmax_chunk(const uint16_t *S, int nkb, int p0, int p1, const HVX_Vector
+ void k_softmax_fixed(const uint16_t *S, uint16_t *P, int nkb, const uint16_t *exp_tab, HVX_Vector *scratch, int p0, int p1, const HVX_Vector *kmask, const HVX_Vector *mx);
+ void k_acc_tile(HVX_Vector *acc, const uint16_t *t16, int first);
+ void k_final_acc(uint16_t *O, const HVX_Vector *acc, int nt);
++/* 016: single-pass online softmax prep: local max, rescale Oacc, write P = exp(S - max) */
++void k_online_prep(const uint16_t *S, uint16_t *P, int nkc, const uint16_t *et,
++                   HVX_Vector *scratch, int p0, int p1, const HVX_Vector *kmask,
++                   HVX_Vector *mx, HVX_Vector *Oacc, int nt);
