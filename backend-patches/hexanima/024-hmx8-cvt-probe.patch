@@ -1,0 +1,48 @@
+diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
+--- a/moss/hexagon/mega/kern.h
++++ b/moss/hexagon/mega/kern.h
+@@ -1,8 +1,9 @@
+ #pragma once
+ /* 015: Z-Image runner LOWRES is host-side only; no kernel-tree change. */
+ /* 017: Z-Image runner cap_embedder caching (host-side only). */
+ /* 019: Z-Image parallel weight-pack loader (runner host side only). */
+ /* 020: Z-Image W_DN split-K x4 (kernel tree only). */
+ /* 021: Z-Image host-side timing probe (runner host side only). */
+ /* 022: Z-Image AdaLN mod precompute on background CPU thread (runner host side only). */
++/* 024: INT8 HMX cvt.ub / :cm assembler probe (opt-in, no runtime change). */
+ /* Z-Image kernel tree is generated from this MOSS tree (see backend-patches/hexanima/011):
+    cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
+diff --git a/zimage/hexagon/mega/hmx8.S b/zimage/hexagon/mega/hmx8.S
+index 50fc39a..0ef201d 100644
+--- a/zimage/hexagon/mega/hmx8.S
++++ b/zimage/hexagon/mega/hmx8.S
+@@ -158,3 +158,29 @@ hmx_clr:
+     jumpr R31;
+ }
+ .size hmx_clr, .-hmx_clr
++.p2align 4,,15
++.global hmx8_cvt_ub
++.type hmx8_cvt_ub, @function
++hmx8_cvt_ub:
++{
++    cvt.ub = acc(R0)
++}
++{
++    mxmem(R1, R2):cm = cvt
++}
++{
++    jumpr R31;
++}
++.size hmx8_cvt_ub, .-hmx8_cvt_ub
++.p2align 4,,15
++.global hmx8_acc_deep_cm
++.type hmx8_acc_deep_cm, @function
++hmx8_acc_deep_cm:
++{
++    activation.ub = mxmem(R0, R1):deep:cm;
++    weight.b = mxmem(R2, R3):deep;
++}
++{
++    jumpr R31;
++}
++.size hmx8_acc_deep_cm, .-hmx8_acc_deep_cm
