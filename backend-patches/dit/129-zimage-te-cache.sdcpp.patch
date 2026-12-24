@@ -1,5 +1,5 @@
 diff --git a/src/conditioning/conditioner.hpp b/src/conditioning/conditioner.hpp
-index f516dee..ccc3b6e 100644
+index f516dee..dd73a3e 100644
 --- a/src/conditioning/conditioner.hpp
 +++ b/src/conditioning/conditioner.hpp
 @@ -18,9 +18,12 @@
@@ -77,7 +77,7 @@ index f516dee..ccc3b6e 100644
          std::string prompt;
          std::pair<int, int> prompt_attn_range;
          std::vector<std::string> extra_prompts;
-@@ -3206,6 +3264,41 @@ struct LLMEmbedder : public Conditioner {
+@@ -3206,6 +3264,38 @@ struct LLMEmbedder : public Conditioner {
          result.c_crossattn        = std::move(hidden_states);
          result.extra_c_crossattns = std::move(extra_hidden_states_vec);
          result.c_vector           = std::move(text_mask);
@@ -91,13 +91,10 @@ index f516dee..ccc3b6e 100644
 +                int64_t cn = result.c_crossattn.numel();
 +                int64_t vn = result.c_vector.empty() ? 0 : result.c_vector.numel();
 +                int64_t ex = (int64_t)result.extra_c_crossattns.size();
-+                auto shape4 = [](const sd::Tensor<float> &t) {
-+                    auto sh = t.shape(); int64_t d[4] = {0, 0, 0, 0};
-+                    for (size_t i = 0; i < sh.size() && i < 4; i++) d[i] = sh[i];
-+                    return d;
-+                };
 +                auto write_tensor = [&](const sd::Tensor<float> &t) -> bool {
-+                    auto d = shape4(t);
++                    auto sh = t.shape();
++                    int64_t d[4] = {0, 0, 0, 0};
++                    for (size_t i = 0; i < sh.size() && i < 4; i++) d[i] = sh[i];
 +                    return fwrite(d, sizeof d, 1, f) == 1 &&
 +                           (t.empty() || fwrite(t.data(), sizeof(float), t.numel(), f) == t.numel());
 +                };
