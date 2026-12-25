@@ -16,4 +16,4 @@
 020-zimage-dn-splitk4.patch
 021-zimage-host-prof.patch
 022-zimage-mod-precompute.patch
-043-zimage-v69-hmx8-gemm-golden.patch
+044-zimage-v69-hmx8-crouton-golden.patch
