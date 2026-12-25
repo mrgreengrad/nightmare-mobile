@@ -16,10 +16,10 @@ on:
         description: "Tag of ghcr.io/snapdragon-toolchain/arm64-android (NDK for the runner)"
         default: "v0.8"
       probe_level:
-        description: "l0 = single MatMul, l1a = multi-MatMul + AdaLN/RMSNorm/SwiGLU (no RoPE/Attn)"
+        description: "l0 = single MatMul, l1a = multi-MatMul+AdaLN chain, l1b = isolated rope/qkv_split/attn"
         default: "l0"
         type: choice
-        options: [l0, l1a]
+        options: [l0, l1a, l1b]
 
 permissions:
   contents: read
@@ -92,20 +92,11 @@ jobs:
           export QNN_SDK_ROOT=$QAIRT_ROOT
           LIB=$QAIRT_ROOT/lib/x86_64-linux-clang
           W="$RUNNER_TEMP/ctx"; mkdir -p "$W/out"; cd "$W"
-          for S in 384 1152; do
-            if [ "$LEVEL" = "l1a" ]; then
-              N="probe_l1a_$S"
-              SCRIPT="$GITHUB_WORKSPACE/engines/hexanima/qnn_probe_l1.py"
-            else
-              N="probe_$S"
-              SCRIPT="$GITHUB_WORKSPACE/engines/hexanima/qnn_probe.py"
-            fi
-            echo "::group::$N export ($LEVEL)"
-            python -I "$SCRIPT" "$S" "$PWD"
-            echo "::endgroup::"
+          build_one() {
+            local N="$1" CALIB="$2"
             echo "::group::$N converter + w8a8 quantizer"
             qairt-converter --onnx_no_simplification --input_network "$N.onnx" --output_path "$N.dlc" --preserve_io_datatype x y
-            qairt-quantizer --input_dlc "$N.dlc" --output_dlc "${N}_int.dlc" --input_list "calib_$S.txt" \
+            qairt-quantizer --input_dlc "$N.dlc" --output_dlc "${N}_int.dlc" --input_list "$CALIB" \
               --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 32 --preserve_io_datatype
             cp "${N}_int.dlc" "$N.dlc"
             echo "::endgroup::"
@@ -118,6 +109,30 @@ jobs:
             qnn-context-binary-utility --context_binary "$N.bin" --json_file "$N.info.json" >/dev/null
             python -c "import json,sys; j=json.load(open(sys.argv[1])); print(json.dumps(j)[:1200])" "$N.info.json"
             echo "::endgroup::"
+          }
+          for S in 384 1152; do
+            if [ "$LEVEL" = "l1b" ]; then
+              SCRIPT="$GITHUB_WORKSPACE/engines/hexanima/qnn_probe_l1b.py"
+              for PART in rope qkv_split attn; do
+                N="probe_l1b_${PART}_$S"
+                echo "::group::$N export ($LEVEL/$PART)"
+                python -I "$SCRIPT" "$PART" "$S" "$PWD"
+                echo "::endgroup::"
+                build_one "$N" "calib_l1b_${PART}_$S.txt" || echo "::warning::$N failed"
+              done
+            elif [ "$LEVEL" = "l1a" ]; then
+              N="probe_l1a_$S"
+              echo "::group::$N export ($LEVEL)"
+              python -I "$GITHUB_WORKSPACE/engines/hexanima/qnn_probe_l1.py" "$S" "$PWD"
+              echo "::endgroup::"
+              build_one "$N" "calib_$S.txt"
+            else
+              N="probe_$S"
+              echo "::group::$N export ($LEVEL)"
+              python -I "$GITHUB_WORKSPACE/engines/hexanima/qnn_probe.py" "$S" "$PWD"
+              echo "::endgroup::"
+              build_one "$N" "calib_$S.txt"
+            fi
           done
 
       - uses: actions/upload-artifact@v4
