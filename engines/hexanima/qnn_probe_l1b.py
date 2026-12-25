@@ -38,6 +38,12 @@ def slice_last(src, st, en, out):
     ini("ax_" + out, np.array([0, 1, 2], np.int64))
     add("Slice", [src, "s_" + out, "e_" + out, "ax_" + out], [out])
 
+def slice4_last(src4, st, en, out):
+    ini("s4_" + out, np.array([0, 0, 0, st], np.int64))
+    ini("e4_" + out, np.array([1, S, NH, en], np.int64))
+    ini("ax4_" + out, np.array([0, 1, 2, 3], np.int64))
+    add("Slice", [src4, "s4_" + out, "e4_" + out, "ax4_" + out], [out])
+
 # Precomputed cos/sin table matching Z-Image's 3D (t+1,0,0) axis-0 RoPE ids.
 cos_t = np.cos(np.linspace(0, 4 * np.pi, S, dtype=np.float32))
 sin_t = np.sin(np.linspace(0, 4 * np.pi, S, dtype=np.float32))
@@ -46,8 +52,8 @@ SIN = np.broadcast_to(sin_t[:, None, None], (S, NH, HD // 2)).copy()[None, ...].
 
 def rope_on_4d(src4, prefix):
     """Rotate [1,S,NH,HD] with precomputed cos/sin -> [1,S,NH,HD] as prefix_out."""
-    slice_last(src4, 0, HD // 2, prefix + "_a")
-    slice_last(src4, HD // 2, HD, prefix + "_b")
+    slice4_last(src4, 0, HD // 2, prefix + "_a")
+    slice4_last(src4, HD // 2, HD, prefix + "_b")
     add("Mul", [prefix + "_a", "cos"], [prefix + "_ac"])
     add("Mul", [prefix + "_b", "sin"], [prefix + "_bs"])
     add("Sub", [prefix + "_ac", prefix + "_bs"], [prefix + "_r0"])
