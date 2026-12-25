@@ -1,0 +1,151 @@
+# Level-0 QNN W8A8 DiT probe on Hexagon v69 (SM7475, 4 MB VTCM).
+# ONE fixed-shape MatMul [1,S,1920] x [1920,10240] -> [1,S,10240], S in {384,1152},
+# matching Z-Image-Turbo's layer-0 FFN-up projection dimensions and activation stats.
+# Reuses the exact QAIRT 2.50.0.260828 toolchain / v69 W8A8 settings proven by
+# hexanima-zimage-vae.yml. Stop-loss: finalize reject, >1.5x fp16 HMX latency, or
+# saturated output -> kill the W8A8 DiT route on v69.
+name: hexanima-qnn-probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      qairt_version:
+        description: "QAIRT SDK version, full (<= the 2.51.0 runtime the app downloads)"
+        default: "2.50.0.260828"
+      hexagon_tag:
+        description: "Tag of ghcr.io/snapdragon-toolchain/arm64-android (NDK for the runner)"
+        default: "v0.8"
+
+permissions:
+  contents: read
+
+env:
+  QV: ${{ inputs.qairt_version || '2.50.0.260828' }}
+  HX_TAG: ${{ inputs.hexagon_tag || 'v0.8' }}
+
+jobs:
+  context:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore the QAIRT zip
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/qairt-zip
+          key: qairt-zip-${{ env.QV }}
+
+      - name: Download the QAIRT SDK
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/qairt-zip
+          URL="https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/$QV/v$QV.zip"
+          want=$(curl -s -o /dev/null -D - -L -r 0-0 "$URL" | grep -i '^content-range' | tail -1 | tr -d '\r' | sed 's|.*/||')
+          echo "expected $want bytes"
+          curl -sS -L --fail --retry 5 --retry-delay 10 -o ~/qairt-zip/qairt.zip "$URL"
+          got=$(stat -c %s ~/qairt-zip/qairt.zip)
+          if [ "$got" != "$want" ]; then echo "::error::downloaded $got bytes, expected $want"; exit 1; fi
+          ls -l ~/qairt-zip
+
+      - name: Unpack the converter, quantizer and generator
+        run: |
+          set -euo pipefail
+          mkdir -p ~/sdk
+          unzip -q ~/qairt-zip/qairt.zip "qairt/$QV/bin/*" "qairt/$QV/lib/python/*" "qairt/$QV/lib/x86_64-linux-clang/*" \
+            "qairt/$QV/include/QNN/*" "qairt/$QV/sdk.yaml" -d ~/sdk
+          echo "QAIRT_ROOT=$HOME/sdk/qairt/$QV" >> "$GITHUB_ENV"
+          grep -E "^(version|build_id)" ~/sdk/qairt/$QV/sdk.yaml
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Python environment
+        run: |
+          set -euo pipefail
+          python -m venv ~/venv
+          . ~/venv/bin/activate
+          python -m pip install -q --upgrade pip
+          python "$QAIRT_ROOT/bin/check-python-dependency" | tail -30
+          pip install -q onnx==1.16.1 "numpy==1.26.4"
+          echo "$HOME/venv/bin" > "$RUNNER_TEMP/venvbin"
+
+      - name: System libraries the SDK tools link
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libc++1 libc++abi1 libtinfo5 2>&1 | tail -3 || true
+
+      - name: Export ONNX + calibrate + quantize + v69 context (S=384,1152)
+        run: |
+          set -euo pipefail
+          . ~/venv/bin/activate
+          set +u; source "$QAIRT_ROOT/bin/envsetup.sh" >/dev/null; set -u
+          export QNN_SDK_ROOT=$QAIRT_ROOT
+          LIB=$QAIRT_ROOT/lib/x86_64-linux-clang
+          W="$RUNNER_TEMP/ctx"; mkdir -p "$W/out"; cd "$W"
+          for S in 384 1152; do
+            N="probe_$S"
+            echo "::group::$N export"
+            python -I "$GITHUB_WORKSPACE/engines/hexanima/qnn_probe.py" "$S" "$PWD"
+            echo "::endgroup::"
+            echo "::group::$N converter + w8a8 quantizer"
+            qairt-converter --onnx_no_simplification --input_network "$N.onnx" --output_path "$N.dlc" --preserve_io_datatype x y
+            qairt-quantizer --input_dlc "$N.dlc" --output_dlc "${N}_int.dlc" --input_list "calib_$S.txt" \
+              --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 32 --preserve_io_datatype
+            cp "${N}_int.dlc" "$N.dlc"
+            echo "::endgroup::"
+            echo "::group::$N context binary (v69, soc 0, vtcm 4)"
+            printf '{"graphs":[{"vtcm_mb":4,"graph_names":["%s"],"O":3.0}],"devices":[{"dsp_arch":"v69","soc_model":0,"cores":[{"perf_profile":"burst","rpc_control_latency":100}]}]}\n' "$N" > "htp_config_$N.json"
+            printf '{"backend_extensions":{"shared_library_path":"libQnnHtpNetRunExtensions.so","config_file_path":"%s/htp_config_%s.json"}}\n' "$PWD" "$N" > "htp_backend_$N.json"
+            qnn-context-binary-generator --dlc_path "$N.dlc" --model "$LIB/libQnnModelDlc.so" --backend "$LIB/libQnnHtp.so" \
+              --output_dir out --binary_file "$N" --config_file "htp_backend_$N.json" --log_level info 2>&1 | tee "$N.finalize.log"
+            cp "out/$N.bin" "$N.bin"
+            qnn-context-binary-utility --context_binary "$N.bin" --json_file "$N.info.json" >/dev/null
+            python -c "import json,sys; j=json.load(open(sys.argv[1])); print(json.dumps(j)[:1200])" "$N.info.json"
+            echo "::endgroup::"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hexanima-qnn-probe-ctx
+          path: |
+            ${{ runner.temp }}/ctx/probe_*.bin
+            ${{ runner.temp }}/ctx/probe_*.info.json
+            ${{ runner.temp }}/ctx/probe_*.finalize.log
+            ${{ runner.temp }}/ctx/golden_*.bin
+            ${{ runner.temp }}/ctx/input_*.bin
+
+  runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: QNN headers of the same QAIRT
+        run: |
+          set -euo pipefail
+          python3 -I engines/hexanima/qairt_extract.py "$QV" "$RUNNER_TEMP/qnn" include/QNN/ sdk.yaml
+      - name: Build qnnprobe in the toolchain image
+        run: |
+          set -euo pipefail
+          IMG=ghcr.io/snapdragon-toolchain/arm64-android:$HX_TAG
+          docker pull -q "$IMG"
+          mkdir -p "$RUNNER_TEMP/out"
+          docker run --rm --platform linux/amd64 -v "$GITHUB_WORKSPACE:/work:ro" -v "$RUNNER_TEMP/qnn:/qnn:ro" \
+            -v "$RUNNER_TEMP/out:/out" "$IMG" bash -c '
+              set -euo pipefail
+              NDKR=$(ls -d /opt/android-ndk-r* | sort -V | tail -1)
+              A=$NDKR/toolchains/llvm/prebuilt/linux-x86_64/bin
+              CXX="$A/aarch64-linux-android29-clang++ -std=c++17 -O2 -w -I/qnn/include/QNN -static-libstdc++"
+              $CXX /work/engines/hexanima/qnnprobe.cpp -o /out/libqnnprobe.so -ldl -llog
+              $A/llvm-strip --strip-all /out/libqnnprobe.so
+              $A/llvm-readelf -d /out/libqnnprobe.so | grep NEEDED
+            '
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/out"
+          ls -l "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hexanima-qnn-probe-runner
+          path: ${{ runner.temp }}/out/libqnnprobe.so
