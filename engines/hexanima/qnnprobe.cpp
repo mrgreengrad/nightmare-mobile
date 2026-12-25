@@ -146,6 +146,7 @@ int main(int argc, char** argv) {
   if (base.rfind("probe_", 0) == 0) {
     auto dot = base.find('.');
     std::string tag = base.substr(6, dot == std::string::npos ? dot : dot - 6);
+    if (tag.rfind("l1a_", 0) == 0) tag = tag.substr(4);   // probe_l1a_384 -> input_384
     derivedIn  = dir + "input_" + tag + ".bin";
     derivedOut = dir + "out_" + tag + ".bin";
   }
