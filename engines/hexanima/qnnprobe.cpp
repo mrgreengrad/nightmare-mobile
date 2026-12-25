@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -136,16 +137,46 @@ int main(int argc, char** argv) {
   std::vector<uint8_t> ibuf(ni * (in16 ? 2 : 4)), obuf(no * (out16 ? 2 : 4));
   setBuf(tin, ibuf.data(), ibuf.size()); setBuf(tout, obuf.data(), obuf.size());
   fprintf(stderr, "qnnprobe: graph=%s in=%u (%s) out=%u (%s)\n", gname, ni, in16 ? "fp16" : "fp32", no, out16 ? "fp16" : "fp32");
-  printf("ready\n"); fflush(stdout);
-  // Derive the probe input from the context path (probe_S.bin -> input_S.bin),
+  // Derive the probe input/output from the context path (probe_S.bin -> input_S.bin / out_S.bin),
   // so the binary can ride on vaetile16's app-spawned protocol: "run Z W H OUT".
-  std::string ctxpath = argv[3], derivedIn = ctxpath;
+  std::string ctxpath = argv[3], derivedIn = ctxpath, derivedOut;
   auto pslash = derivedIn.find_last_of('/');
+  std::string dir = pslash == std::string::npos ? "" : derivedIn.substr(0, pslash + 1);
   std::string base = pslash == std::string::npos ? derivedIn : derivedIn.substr(pslash + 1);
   if (base.rfind("probe_", 0) == 0) {
     auto dot = base.find('.');
-    derivedIn = (pslash == std::string::npos ? "" : derivedIn.substr(0, pslash + 1))
-              + "input_" + base.substr(6, dot == std::string::npos ? dot : dot - 6) + ".bin";
+    std::string tag = base.substr(6, dot == std::string::npos ? dot : dot - 6);
+    derivedIn  = dir + "input_" + tag + ".bin";
+    derivedOut = dir + "out_" + tag + ".bin";
+  }
+  printf("ready\n"); fflush(stdout);
+  // Self-test immediately after ready: 5 graphExecute calls, timings + output to
+  // stderr (vaetile16.log), immune to the parent's stdin command timing.
+  {
+    auto b = readFile(derivedIn);
+    if (b.size() != (size_t)ni * 4) {
+      fprintf(stderr, "SELFTEST bad input %s size=%zu need=%u\n", derivedIn.c_str(), b.size(), ni * 4);
+    } else {
+      const float* fp = (const float*)b.data();
+      if (in16) { __fp16* d = (__fp16*)ibuf.data(); for (uint32_t i = 0; i < ni; i++) d[i] = (__fp16)fp[i]; }
+      else memcpy(ibuf.data(), b.data(), (size_t)ni * 4);
+      for (int it = 0; it < 5; ++it) {
+        auto s0 = std::chrono::steady_clock::now();
+        Qnn_ErrorHandle_t er = qi.graphExecute(graph, &tin, 1, &tout, 1, nullptr, nullptr);
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count();
+        fprintf(stderr, "QNNPROBE_SELFTEST it=%d ms=%.2f rc=0x%lx\n", it, ms, (unsigned long)er);
+        if (er != QNN_SUCCESS) break;
+        if (it == 0) {
+          std::vector<float> o(no);
+          if (out16) { const __fp16* sp = (const __fp16*)obuf.data(); for (uint32_t i = 0; i < no; i++) o[i] = (float)sp[i]; }
+          else memcpy(o.data(), obuf.data(), (size_t)no * 4);
+          double ss = 0; for (uint32_t i = 0; i < no; i++) ss += (double)o[i] * o[i];
+          FILE* f = fopen(derivedOut.c_str(), "wb"); if (f) { fwrite(o.data(), 4, no, f); fclose(f); }
+          fprintf(stderr, "QNNPROBE_SELFTEST wrote %s rms=%.3f\n", derivedOut.c_str(), sqrt(ss / no));
+        }
+      }
+      fflush(stderr);
+    }
   }
   std::string line;
   while (std::getline(std::cin, line)) {
