@@ -137,11 +137,26 @@ int main(int argc, char** argv) {
   setBuf(tin, ibuf.data(), ibuf.size()); setBuf(tout, obuf.data(), obuf.size());
   fprintf(stderr, "qnnprobe: graph=%s in=%u (%s) out=%u (%s)\n", gname, ni, in16 ? "fp16" : "fp32", no, out16 ? "fp16" : "fp32");
   printf("ready\n"); fflush(stdout);
+  // Derive the probe input from the context path (probe_S.bin -> input_S.bin),
+  // so the binary can ride on vaetile16's app-spawned protocol: "run Z W H OUT".
+  std::string ctxpath = argv[3], derivedIn = ctxpath;
+  auto pslash = derivedIn.find_last_of('/');
+  std::string base = pslash == std::string::npos ? derivedIn : derivedIn.substr(pslash + 1);
+  if (base.rfind("probe_", 0) == 0) {
+    auto dot = base.find('.');
+    derivedIn = (pslash == std::string::npos ? "" : derivedIn.substr(0, pslash + 1))
+              + "input_" + base.substr(6, dot == std::string::npos ? dot : dot - 6) + ".bin";
+  }
   std::string line;
   while (std::getline(std::cin, line)) {
-    std::istringstream ss(line); std::string cmd, fi, fo; ss >> cmd >> fi >> fo;
+    std::istringstream ss(line); std::string cmd, a1, a2, a3, a4;
+    ss >> cmd >> a1 >> a2 >> a3 >> a4;
     if (cmd == "quit") break;
     if (cmd != "run") continue;
+    // "run IN OUT" (standalone) or "run Z W H OUT" (vaetile16 protocol)
+    std::string fi = a4.empty() ? a1 : derivedIn;
+    std::string fo = a4.empty() ? a2 : (derivedIn.rfind("input_", 0) == 0
+        ? derivedIn.substr(0, derivedIn.find_last_of('/') + 1) + "out_" + derivedIn.substr(6) : a4);
     auto b = readFile(fi);
     if (b.size() != (size_t)ni * 4) { fprintf(stderr, "bad input size %zu (need %u)\n", b.size(), ni * 4); printf("error\n"); fflush(stdout); continue; }
     const float* fp = (const float*)b.data();
@@ -155,6 +170,11 @@ int main(int argc, char** argv) {
     if (out16) { const __fp16* sp = (const __fp16*)obuf.data(); for (uint32_t i = 0; i < no; i++) o[i] = (float)sp[i]; }
     else memcpy(o.data(), obuf.data(), (size_t)no * 4);
     FILE* f = fopen(fo.c_str(), "wb"); fwrite(o.data(), 4, no, f); fclose(f);
+    if (!a4.empty()) {  // vaetile16 caller expects a [3,H,W] fp32 image at a4
+      size_t dummy = (size_t)3 * atoi(a2.c_str()) * atoi(a3.c_str());
+      std::vector<float> z(dummy, 0.f);
+      FILE* g = fopen(a4.c_str(), "wb"); if (g) { fwrite(z.data(), 4, dummy, g); fclose(g); }
+    }
     printf("done %.2f\n", ms); fflush(stdout);
   }
   return 0;
