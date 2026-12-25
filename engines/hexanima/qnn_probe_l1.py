@@ -130,7 +130,7 @@ add("Mul", ["gt_f", "dnnorm"], ["fgated"])
 add("Add", ["x2", "fgated"], ["y"])
 
 g = helper.make_graph(
-    nodes, f"l1a_{S}",
+    nodes, f"probe_l1a_{S}",
     [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, S, D])],
     [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, S, D])],
     [numpy_helper.from_array(v.astype(np.float32), k) for k, v in inits.items()],
@@ -138,7 +138,7 @@ g = helper.make_graph(
 m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 13)], ir_version=8)
 m.producer_name = "qnn-probe-l1a"
 onnx.checker.check_model(m)
-name = f"l1a_{S}"
+name = f"probe_l1a_{S}"
 onnx.save(m, os.path.join(OUT, name + ".onnx"))
 golden.tofile(os.path.join(OUT, f"golden_{S}.bin"))
 x0.tofile(os.path.join(OUT, f"input_{S}.bin"))
