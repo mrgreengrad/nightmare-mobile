@@ -16,4 +16,4 @@
 020-zimage-dn-splitk4.patch
 021-zimage-host-prof.patch
 022-zimage-mod-precompute.patch
-027-zimage-v69-hmx8-bias-layout.patch
+028-zimage-v69-hmx8-bias-save.patch
