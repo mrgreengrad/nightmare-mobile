@@ -3,6 +3,7 @@
 // usage: qnnprobe BACKEND.so SYSTEM.so CONTEXT.bin
 // stdin: "run IN OUT" (fp32 raw in/out) -> prints "done <ms>"; "quit".
 #include <dlfcn.h>
+#include <dirent.h>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -49,7 +50,33 @@ static uint32_t tType(const Qnn_Tensor_t& t) {
 }
 
 int main(int argc, char** argv) {
-  if (argc < 4) { fprintf(stderr, "usage: qnnprobe BACKEND SYSTEM CONTEXT.bin\n"); return 2; }
+  if (argc < 4) { fprintf(stderr, "usage: qnnprobe BACKEND SYSTEM CONTEXT.bin [RUNTIME_DIR]\n"); return 2; }
+  // ⚠ Android's linker ignores LD_LIBRARY_PATH for app processes: libQnnHtp.so
+  // dlopens libQnnHtpV<arch>Stub.so by BARE name. Preload the host-side stub and
+  // fastrpc client by ABSOLUTE path before dlopen'ing the backend (nmqnn.cpp lesson).
+  std::string rt = argc > 4 ? argv[4] : "";
+  if (rt.empty()) {
+    std::string b = argv[1]; auto p = b.find_last_of('/');
+    if (p != std::string::npos) rt = b.substr(0, p);
+  }
+  if (!rt.empty()) {
+    std::string adsp = rt + ";/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp";
+    setenv("ADSP_LIBRARY_PATH", adsp.c_str(), 1);
+    for (const char* c : {"libcdsprpc.so", "/vendor/lib64/libcdsprpc.so",
+                          "libadsprpc.so", "/vendor/lib64/libadsprpc.so"})
+      if (dlopen(c, RTLD_NOW | RTLD_GLOBAL)) break;
+    DIR* d = opendir(rt.c_str());
+    if (d) {
+      struct dirent* e;
+      while ((e = readdir(d))) {
+        std::string n = e->d_name;
+        if (n.rfind("libQnnHtpV", 0) != 0 || n.find("Skel") != std::string::npos) continue;
+        if (!dlopen((rt + "/" + n).c_str(), RTLD_NOW | RTLD_GLOBAL))
+          fprintf(stderr, "preload skipped %s: %s\n", n.c_str(), dlerror());
+      }
+      closedir(d);
+    }
+  }
   void* hb = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
   void* hs = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
   if (!hb || !hs) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 1; }
