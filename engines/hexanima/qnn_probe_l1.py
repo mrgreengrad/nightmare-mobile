@@ -37,7 +37,7 @@ def wmat(k, std):
 Wqkv = wmat(11520, 2.617)   # [1920, 11520]
 Wo   = f16(rng.normal(0.0, 1.953, (3840, D)).astype(np.float32))  # [3840, 1920]
 Wug  = wmat(20480, 2.830)   # [1920, 20480]
-Wdn  = f16(rng.normal(0.0, 2.459, (D, 10240)).astype(np.float32)) # [10240, 1920]
+Wdn  = f16(rng.normal(0.0, 2.459, (10240, D)).astype(np.float32)) # [10240, 1920]
 
 n1w = np.ones((1, D), np.float32)
 n2w = np.ones((1, D), np.float32)
@@ -60,7 +60,8 @@ def chain(x):
     h2 = rms(x2, n1w) * (1.0 + sc_f) + sh_f
     ug = h2 @ Wug
     u, g = ug[:, :, :10240], ug[:, :, 10240:]
-    mid = (u / (1.0 + np.exp(-u))) * g         # SiLU gate
+    uc = np.clip(u, -80.0, 80.0)
+    mid = (u / (1.0 + np.exp(-uc))) * g        # SiLU gate
     dn = mid @ Wdn
     y = x2 + gt_f * rms(dn, n2w)
     return y
