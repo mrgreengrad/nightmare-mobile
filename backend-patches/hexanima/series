@@ -16,4 +16,4 @@
 020-zimage-dn-splitk4.patch
 021-zimage-host-prof.patch
 022-zimage-mod-precompute.patch
-038-zimage-v69-hmx8-weight-values.patch
+039-zimage-v69-hmx8-weight-tile.patch
