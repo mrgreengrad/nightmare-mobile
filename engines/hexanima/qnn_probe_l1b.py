@@ -130,6 +130,8 @@ m.producer_name = f"qnn-probe-l1b-{PART}"
 onnx.checker.check_model(m)
 onnx.save(m, os.path.join(OUT, name + ".onnx"))
 golden.tofile(os.path.join(OUT, f"golden_{TAG}.bin"))
+if PART != "rope":
+    x0 = qkv
 x0.tofile(os.path.join(OUT, f"input_{TAG}.bin"))
 calib = []
 for i in range(4):
