@@ -1,0 +1,145 @@
+diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
+--- a/moss/hexagon/mega/kern.h
++++ b/moss/hexagon/mega/kern.h
+@@ -1,8 +1,9 @@
+ #pragma once
+ /* 015: Z-Image runner LOWRES is host-side only; no kernel-tree change. */
+ /* 017: Z-Image runner cap_embedder caching (host-side only). */
+ /* 019: Z-Image parallel weight-pack loader (runner host side only). */
+ /* 020: Z-Image W_DN split-K x4 (kernel tree only). */
+ /* 021: Z-Image host-side timing probe (runner host side only). */
+ /* 022: Z-Image AdaLN mod precompute on background CPU thread (runner host side only). */
++/* 047: v69 INT8 HMX W 32KB wr=32767 differential mapping (opt-in mode 99). */
+ /* Z-Image kernel tree is generated from this MOSS tree (see backend-patches/hexanima/011):
+    cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
+diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
+index c25883c..c29fa1b 100644
+--- a/zimage/hexagon/mega/blk.c
++++ b/zimage/hexagon/mega/blk.c
+@@ -308,6 +308,73 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
+       if (HAP_compute_res_hmx_lock(ctx)) { *rc = -2; return 0; }
+     }
+     if (tr) { *rc = -77; HAP_compute_res_hmx_unlock(ctx); return 0; } }
++  if (meta[M_MODE] == 99) {   /* 047: W 32KB wr=32767 differential mapping */
++    extern void hmx8_clr(void);
++    extern void hmx8_bias2(uint32_t);
++    extern void hmx8_bias_store(uint32_t);
++    extern void hmx8_acc_deep_cm(const uint8_t *, uint32_t, const uint8_t *, uint32_t);
++    extern void hmx8_st_cmsat(uint8_t *, uint32_t);
++#define SYNC(p, n) do { for (char *c_ = (char *)(p); c_ < (char *)(p) + (n); c_ += 32) Q6_dccleaninva_A(c_); } while (0)
++    static int g_done = 0;
++    if (g_done) goto done;
++    g_done = 1;
++    uint8_t *pa = vt, *pw = vt + 65536, *pb = vt + 131072, *po = vt + 196608;
++    float *pr = (float *)(blob + meta[M_MID]);
++    const int N = 256;  /* 256 x 128B = 32768B */
++    for (int i = 0; i < 64 + N * 8; i++) pr[i] = 0;
++    uint32_t saved[64] __attribute__((aligned(128)));
++    memset(pb, 0, 256); SYNC(pb, 256);
++    hmx8_bias_store((uint32_t)(uintptr_t)pb);
++    SYNC(pb, 256);
++    for (int i = 0; i < 64; i++) saved[i] = ((uint32_t *)pb)[i];
++    for (int i = 0; i < 32; i++) ((uint32_t *)pb)[i] = 0x00004000u;
++    for (int i = 0; i < 32; i++) ((uint32_t *)pb)[32 + i] = 0;
++    SYNC(pb, 256);
++    const uint32_t ar = 2048u * 8 - 1u, wr = (32768u - 128u) | 0x7Fu;
++    memset(pa, 0x81, 16384); SYNC(pa, 16384);
++    memset(pw, 0x01, 32768); SYNC(pw, 32768);
++    memset(po, 0xEE, 2048);
++    hmx_clr(); hmx8_clr();
++    hmx8_bias2((uint32_t)(uintptr_t)pb);
++    hmx8_acc_deep_cm(pa, ar, pw, wr);
++    hmx8_st_cmsat(po, 0x3Fu << 5);
++    SYNC(po, 2048);
++    uint8_t base[2048]; memcpy(base, po, 2048);
++    pr[64] = (float)base[0]; pr[65] = (float)base[1024]; pr[66] = (float)base[2047];
++    for (int k = 0; k < N; k++) {
++      memset(pw + k * 128, 0x7F, 128);
++      SYNC(pw, 32768);
++      memset(po, 0xEE, 2048);
++      hmx_clr(); hmx8_clr();
++      hmx8_bias2((uint32_t)(uintptr_t)pb);
++      hmx8_acc_deep_cm(pa, ar, pw, wr);
++      hmx8_st_cmsat(po, 0x3Fu << 5);
++      SYNC(po, 2048);
++      const uint8_t *o = (const uint8_t *)po;
++      int cnt = 0, first = -1, last = -1, dmin = 999, dmax = -999, np = 0;
++      uint32_t pos[8] = {0};
++      for (int j = 0; j < 2048; j++) if (o[j] != base[j]) {
++        int d = (int)o[j] - (int)base[j];
++        if (first < 0) first = j;
++        last = j; cnt++;
++        if (d < dmin) dmin = d;
++        if (d > dmax) dmax = d;
++        if (np < 8) pos[np++] = (uint32_t)(j | ((d + 128) << 12));
++      }
++      float *dst = pr + 64 + 8 + k * 8;
++      dst[0] = (float)cnt; dst[1] = (float)first; dst[2] = (float)last;
++      dst[3] = (float)dmin; dst[4] = (float)dmax;
++      dst[5] = (float)pos[0]; dst[6] = (float)pos[1]; dst[7] = (float)pos[2];
++      memset(pw + k * 128, 0x01, 128);
++    }
++    for (int i = 0; i < 64; i++) ((uint32_t *)pb)[i] = saved[i];
++    SYNC(pb, 256);
++    hmx_clr(); hmx8_clr();
++    hmx8_bias2((uint32_t)(uintptr_t)pb);
++    SYNC(pr, (64 + N * 8) * 4);
++#undef SYNC
++    goto done;
++  }
+   hmx_clr();
+   g_ncb = meta[M_NCB] ? meta[M_NCB] : 120;   /* Z-Image hidden 3840 */
+   const int ntok = meta[M_NTOK], ns = ntok / 32;
+diff --git a/zimage/hexagon/mega/hmx8.S b/zimage/hexagon/mega/hmx8.S
+index 50fc39a..5191e78 100644
+--- a/zimage/hexagon/mega/hmx8.S
++++ b/zimage/hexagon/mega/hmx8.S
+@@ -158,3 +158,26 @@ hmx_clr:
+     jumpr R31;
+ }
+ .size hmx_clr, .-hmx_clr
++.p2align 4,,15
++.global hmx8_acc_deep_cm
++.type hmx8_acc_deep_cm, @function
++hmx8_acc_deep_cm:
++{
++    activation.ub = mxmem(R0, R1):deep:cm;
++    weight.b = mxmem(R2, R3):deep;
++}
++{
++    jumpr R31;
++}
++.size hmx8_acc_deep_cm, .-hmx8_acc_deep_cm
++.p2align 4,,15
++.global hmx8_bias_store
++.type hmx8_bias_store, @function
++hmx8_bias_store:
++{
++    mxmem2(R0) = bias
++}
++{
++    jumpr R31;
++}
++.size hmx8_bias_store, .-hmx8_bias_store
+diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
+index 4e84d96..9084691 100644
+--- a/zimage/zimagerun/zimagerun.cpp
++++ b/zimage/zimagerun/zimagerun.cpp
+@@ -698,6 +698,17 @@ static bool render_step(const std::string &root, int n, const std::string &packd
+   dump_file("t_emb.bin", t_emb, sizeof t_emb);
+   dump_file("cos.bin", cosT, (size_t)(ntok / 32) * 2048 * 4);
+   dump_file("sin.bin", sinT, (size_t)(ntok / 32) * 2048 * 4);
++  if (const char *hp = getenv("ZIMAGE_HMX8_PROBE"); hp && atoi(hp) == 2) {
++    int pm[M_NMETA]; memset(pm, 0, sizeof pm);
++    pm[M_MODE] = 99; pm[M_FIRST] = 1; pm[M_NW] = g_nw; pm[M_NCB] = 120;
++    pm[M_MID] = (int)L.meta[M_MID]; pm[M_MOD] = (int)L.meta[M_MOD];
++    std::vector<f32> pmod(6 * DIM, 0);
++    int ptimes[32];
++    if (call_block(pm, g_blk[0], g_blob, pmod.data(), ptimes) == 0) {
++      sync_inval(g_blob);
++      dump_file("hmx8_probe.bin", g_blob.p + L.meta[M_MID], (64 + 256 * 8) * 4);
++    }
++  }
+   sync_clean(blob);
+   {
+     std::vector<int> bl; std::vector<bool> ad;
