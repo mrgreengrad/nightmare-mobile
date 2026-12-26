@@ -33,7 +33,7 @@ index c25883c..bde6d94 100644
    k_rms_prep(LM, LN, gain + 256, sh_a, sc_a);              /* attn_norm1 */
    pool_run(p_ln, &P); TICK();
 diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
-index 4e84d96..731a8e5 100644
+index 4e84d96..25b6778 100644
 --- a/zimage/zimagerun/zimagerun.cpp
 +++ b/zimage/zimagerun/zimagerun.cpp
 @@ -41,6 +41,7 @@ extern "C" {
@@ -78,7 +78,7 @@ index 4e84d96..731a8e5 100644
 +                         orow((size_t)ntok * DIM), yrow((size_t)ntok * DIM);
 +        x32_to_rows((const f32 *)(blob.p + meta[M_X]), ntok, DIM, xrow.data(), ns);
 +        double qms = 0, pms = 0;
-+        const f32 *pin[1] = {xrow.data()}; f32 *pout[1] = {qkv.data()};
++        std::vector<const f32 *> pin = {xrow.data()}; std::vector<f32 *> pout = {qkv.data()};
 +        ok = g_qnn.run(g_qnn_pre[b], pin, pout, &qms);
 +        if (ok) {
 +          zqnn::rows_to_crouton(qkv.data(), (uint16_t *)(blob.p + meta[M_Q]), ntok, NCB, DIM);
@@ -92,7 +92,7 @@ index 4e84d96..731a8e5 100644
 +          if (ok) {
 +            sync_inval(blob);
 +            zqnn::crouton_to_rows((const uint16_t *)(blob.p + meta[M_O]), orow.data(), ntok, NCB, DIM);
-+            const f32 *qin[2] = {orow.data(), xrow.data()}; f32 *qout[1] = {yrow.data()};
++            std::vector<const f32 *> qin = {orow.data(), xrow.data()}; std::vector<f32 *> qout = {yrow.data()};
 +            ok = g_qnn.run(g_qnn_post[b], qin, qout, &pms);
 +            if (ok) {
 +              rows_to_x32(yrow.data(), ntok, DIM, (f32 *)(blob.p + meta[M_X]), ns);
