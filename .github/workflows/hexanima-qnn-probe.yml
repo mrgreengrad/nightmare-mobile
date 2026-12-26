@@ -19,7 +19,7 @@ on:
         description: "l0 = single MatMul, l1a = multi-MatMul+AdaLN chain, l1b = isolated rope/qkv_split/attn, real0 = real-weight block0"
         default: "l0"
         type: choice
-        options: [l0, l1a, l1b, real0]
+        options: [l0, l1a, l1b, real0, real0split]
 
 permissions:
   contents: read
@@ -93,9 +93,9 @@ jobs:
           LIB=$QAIRT_ROOT/lib/x86_64-linux-clang
           W="$RUNNER_TEMP/ctx"; mkdir -p "$W/out"; cd "$W"
           build_one() {
-            local N="$1" CALIB="$2"
+            local N="$1" CALIB="$2" IODATA="${3:-x y}"
             echo "::group::$N converter + w8a8 quantizer"
-            qairt-converter --onnx_no_simplification --input_network "$N.onnx" --output_path "$N.dlc" --preserve_io_datatype x y
+            qairt-converter --onnx_no_simplification --input_network "$N.onnx" --output_path "$N.dlc" --preserve_io_datatype $IODATA
             qairt-quantizer --input_dlc "$N.dlc" --output_dlc "${N}_int.dlc" --input_list "$CALIB" \
               --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 32 --preserve_io_datatype
             cp "${N}_int.dlc" "$N.dlc"
@@ -111,7 +111,13 @@ jobs:
             echo "::endgroup::"
           }
           for S in 384 1152; do
-            if [ "$LEVEL" = "l1b" ]; then
+            if [ "$LEVEL" = "real0split" ]; then
+              echo "::group::qnn_pre_$S / qnn_post_$S export (real layer0 weights)"
+              python -I "$GITHUB_WORKSPACE/engines/hexanima/export_real_block0_split.py" "$S" "$PWD" "$GITHUB_WORKSPACE/engines/hexanima"
+              echo "::endgroup::"
+              build_one "qnn_pre_$S" "calib_qnn_pre_$S.txt" "x qkv"
+              build_one "qnn_post_$S" "calib_qnn_post_$S.txt" "attn_in x y"
+            elif [ "$LEVEL" = "l1b" ]; then
               SCRIPT="$GITHUB_WORKSPACE/engines/hexanima/qnn_probe_l1b.py"
               for PART in rope qkv_split attn; do
                 N="probe_l1b_${PART}_$S"
@@ -147,16 +153,22 @@ jobs:
           path: |
             ${{ runner.temp }}/ctx/probe_*.info.json
             ${{ runner.temp }}/ctx/probe_*.finalize.log
+            ${{ runner.temp }}/ctx/qnn_*.info.json
+            ${{ runner.temp }}/ctx/qnn_*.finalize.log
             ${{ runner.temp }}/ctx/golden_*.bin
             ${{ runner.temp }}/ctx/input_*.bin
       - uses: actions/upload-artifact@v4
         with:
           name: hexanima-qnn-probe-ctx384
-          path: ${{ runner.temp }}/ctx/probe_*_384.bin
+          path: |
+            ${{ runner.temp }}/ctx/probe_*_384.bin
+            ${{ runner.temp }}/ctx/qnn_*_384.bin
       - uses: actions/upload-artifact@v4
         with:
           name: hexanima-qnn-probe-ctx1152
-          path: ${{ runner.temp }}/ctx/probe_*_1152.bin
+          path: |
+            ${{ runner.temp }}/ctx/probe_*_1152.bin
+            ${{ runner.temp }}/ctx/qnn_*_1152.bin
 
   runner:
     runs-on: ubuntu-latest
