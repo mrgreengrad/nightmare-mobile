@@ -64,6 +64,11 @@ jobs:
           done
           git diff --stat
 
+      - name: QNN headers for the zimage runner's HTP bridge (via HTTP Range)
+        run: |
+          set -euo pipefail
+          python3 -I engines/hexanima/qairt_extract.py "2.50.0.260828" "$RUNNER_TEMP/qnn" include/QNN/ sdk.yaml
+
       - name: Build inside the Hexagon toolchain image
         run: |
           set -euo pipefail
@@ -72,7 +77,8 @@ jobs:
           echo "image digest: $(docker inspect --format '{{index .RepoDigests 0}}' "$IMG")"
           mkdir -p "$RUNNER_TEMP/out"
           docker run --rm --platform linux/amd64 -v "$RUNNER_TEMP/hx:/hx" -v "$GITHUB_WORKSPACE:/work:ro" \
-            -v "$RUNNER_TEMP/out:/out" "$IMG" bash /work/engines/hexanima/build_in_image.sh
+            -v "$RUNNER_TEMP/qnn:/qnn:ro" -v "$RUNNER_TEMP/out:/out" -e QNN_INC=/qnn/include/QNN \
+            "$IMG" bash /work/engines/hexanima/build_in_image.sh
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/out"
 
       # The converters again, for this x86 runner: what the golden checks run (docs/HEXANIMA-V69.md §6).
