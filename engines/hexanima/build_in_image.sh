@@ -57,13 +57,15 @@ skel zimage/hexagon/mega dsp/zimage v69
 # ---- arm64 executables ------------------------------------------------------------------------------------------
 CXX="$A/aarch64-linux-android31-clang++ -std=c++17 -O3 -march=armv8.2-a+fp16+dotprod -static-libstdc++"
 CC="$A/aarch64-linux-android31-clang -O2 -w"
-FINC="-I$S/incs -I$S/incs/stddef -I$S/ipc/fastrpc/incs -I$S/ipc/fastrpc/rpcmem/inc"
+FINC="-I$S/incs -I$S/incs/stddef -I$S/ipc/fastrpc/incs -I$S/ipc/fastrpc/rpcmem/inc ${QNN_INC:+-I$QNN_INC}"
 # The FastRPC host stubs (mega_stub.c, from qaic above): Anima's and MOSS's IDL differ (MOSS adds dump).
 $CC $FINC -I"$TMP/dsp/anima" -c "$TMP/dsp/anima/mega_stub.c" -o "$TMP/anima_stub.o"
 $CC $FINC -I"$TMP/dsp/moss" -c "$TMP/dsp/moss/mega_stub.c" -o "$TMP/moss_stub.o"
 $CXX -w $FINC -I"$TMP/dsp/anima" -I/hx/hexagon/mega -c /hx/hexagon/mega/megarun.cpp -o "$TMP/megarun.o"
 $CXX -w $FINC -I"$TMP/dsp/moss" -I/hx/moss/hexagon/mega -c /hx/moss/mossrun/mossrun.cpp -o "$TMP/mossrun.o"
 # Z-Image runner: same IDL as MOSS (mega.idl copied into the zimage tree), reuse moss_stub.o
+# 026: our own on-device QNN HTP W8A8 bridge header (QNN_INC supplied by hexanima-v69.yml).
+cp /work/engines/hexanima/qnn_mix.hpp /hx/zimage/zimagerun/
 $CXX -w $FINC -I"$TMP/dsp/moss" -I/hx/zimage/hexagon/mega -c /hx/zimage/zimagerun/zimagerun.cpp -o "$TMP/zimagerun.o"
 
 # libcdsprpc.so is a phone library HexAnima links against a copy "pulled from the phone". The SDK's copy lacks
