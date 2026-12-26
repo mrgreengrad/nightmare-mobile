@@ -16,10 +16,10 @@ on:
         description: "Tag of ghcr.io/snapdragon-toolchain/arm64-android (NDK for the runner)"
         default: "v0.8"
       probe_level:
-        description: "l0 = single MatMul, l1a = multi-MatMul+AdaLN chain, l1b = isolated rope/qkv_split/attn"
+        description: "l0 = single MatMul, l1a = multi-MatMul+AdaLN chain, l1b = isolated rope/qkv_split/attn, real0 = real-weight block0"
         default: "l0"
         type: choice
-        options: [l0, l1a, l1b]
+        options: [l0, l1a, l1b, real0]
 
 permissions:
   contents: read
@@ -120,6 +120,12 @@ jobs:
                 echo "::endgroup::"
                 build_one "$N" "calib_l1b_${PART}_$S.txt" || echo "::warning::$N failed"
               done
+            elif [ "$LEVEL" = "real0" ]; then
+              N="probe_real0_$S"
+              echo "::group::$N export (real layer0 weights via HTTP Range)"
+              python -I "$GITHUB_WORKSPACE/engines/hexanima/export_real_block0.py" "$S" "$PWD" "$GITHUB_WORKSPACE/engines/hexanima"
+              echo "::endgroup::"
+              build_one "$N" "calib_real0_$S.txt"
             elif [ "$LEVEL" = "l1a" ]; then
               N="probe_l1a_$S"
               echo "::group::$N export ($LEVEL)"
