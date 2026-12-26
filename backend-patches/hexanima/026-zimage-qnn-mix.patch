@@ -1,0 +1,143 @@
+diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
+index c29594e..4d8703c 100644
+--- a/moss/hexagon/mega/kern.h
++++ b/moss/hexagon/mega/kern.h
+@@ -5,6 +5,7 @@
+ /* 020: Z-Image W_DN split-K x4 (kernel tree only). */
+ /* 021: Z-Image host-side timing probe (runner host side only). */
+ /* 022: Z-Image AdaLN mod precompute on background CPU thread (runner host side only). */
++/* 026: Z-Image QNN HTP W8A8 hybrid bridge, M_MODE=31 RoPE+Attn only (runner + kernel tree). */
+ /* Z-Image kernel tree is generated from this MOSS tree (see backend-patches/hexanima/011):
+    cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
+ #include <stdint.h>
+diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
+index c25883c..bde6d94 100644
+--- a/zimage/hexagon/mega/blk.c
++++ b/zimage/hexagon/mega/blk.c
+@@ -389,6 +389,17 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
+     const gemm_geo_t gp = {4096 / 32, 4096 / 32 + 4, 0, Lq, 4, 4};
+     gemm_run_geo(h16, ntok, 4096 + 128, WB(0), DIM, t16, vt, &e, &gp); TICK(); goto done;
+   }
++  if (meta[M_MODE] == 31) {   /* QNN hybrid: RoPE + Attention only; host fills M_Q/M_K/M_V crouton, we write M_O */
++    for (int s = 0; s < ns; s++)
++      for (int hd = 0; hd < NHEAD; hd++) {
++        k_rmsrope_head(q16 + ((size_t)s * NCB + hd * 4) * 1024, gain,
++                       cosT + s * 2048, sinT + s * 2048, 1, 0.08838834764831845f);
++        k_rmsrope_head(k16 + ((size_t)s * NCB + hd * 4) * 1024, gain + 128,
++                       cosT + s * 2048, sinT + s * 2048, 1, 1.0f);
++      }
++    attn_run(q16, k16, v16, o16, ns, ntok, meta[M_NVALID], vt);
++    goto done;
++  }
+   /* ---- attention half (Z-Image: input RMSNorm+modulate, attn, OUTPUT RMSNorm, gated residual) ---- */
+   k_rms_prep(LM, LN, gain + 256, sh_a, sc_a);              /* attn_norm1 */
+   pool_run(p_ln, &P); TICK();
+diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
+index 4e84d96..731a8e5 100644
+--- a/zimage/zimagerun/zimagerun.cpp
++++ b/zimage/zimagerun/zimagerun.cpp
+@@ -41,6 +41,7 @@ extern "C" {
+ #include "mega.h"
+ }
+ #include "blk_meta.h"
++#include "qnn_mix.hpp"   /* 026: on-device QNN HTP W8A8 hybrid bridge for SM7475/v69 */
+ 
+ typedef float f32;
+ static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+@@ -172,6 +173,17 @@ static bool g_log_steps = false;  // ZIMAGE_LOG_BLOCKS: per-block x_rms
+ static int g_nw = 3;              // ZIMAGE_NW: HMX pool workers (1..5, default 3)
+ static bool g_prof = false;       // ZIMAGE_PROF: per-block / per-stage timings
+ static bool g_hprof = false;      // 021: ZIMAGE_HPROF, host-side timing breakdown (opt-in)
++// 026: QNN HTP W8A8 hybrid split. Off by default; NM_ZIMAGE_QNN_MIX=1 enables the
++// block list from NM_ZIMAGE_QNN_BLOCKS (default "0") with contexts from NM_ZIMAGE_QNN_CTX.
++static bool g_qnn_mix = false;
++static std::string g_qnn_ctxdir;
++static std::vector<int> g_qnn_blocks;
++static zqnn::Mix g_qnn;
++static zqnn::Graph g_qnn_pre[2], g_qnn_post[2];
++static bool g_qnn_is_mixed(int pk) {
++  for (int b : g_qnn_blocks) if (b == pk) return true;
++  return false;
++}
+ struct HProf { double mod = 0, blob_sync = 0, blob_sync2 = 0, map = 0, invoke = 0, inv = 0, load = 0, wsync = 0, wait = 0, r2x = 0, x2r = 0; int blocks = 0; };
+ static HProf g_hp;                // each field written by one thread only (loader vs main)
+ static void dump_file(const char *name, const void *p, size_t n) {
+@@ -470,7 +482,46 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
+     // (The old `if (!call_block())` dump branch was correct; this refactor broke it,
+     // causing every run_blocks to stop after the first block -> 29 layers skipped.)
+     int bt[32]; memset(bt, 0, sizeof bt);
+-    bool ok = (call_block(meta, w, blob, mod, bt) == 0);
++    bool ok = false;
++    if (g_qnn_mix && g_qnn.ready && g_qnn_is_mixed(pk)) {
++      // 026: hybrid QNN W8A8 (QKV/O/FFN) + HMX RoPE/Attn (blk.c M_MODE=31).
++      // Bucket 0 = seq<=384 (LOWRES steps), bucket 1 = seq>384 (full-res steps).
++      const int b = (ntok <= 384) ? 0 : 1;
++      const int NCB = 120, DIM = 3840;
++      if (g_qnn_pre[b].ready && g_qnn_post[b].ready) {
++        std::vector<f32> xrow((size_t)ntok * DIM), qkv((size_t)ntok * 3 * DIM),
++                         orow((size_t)ntok * DIM), yrow((size_t)ntok * DIM);
++        x32_to_rows((const f32 *)(blob.p + meta[M_X]), ntok, DIM, xrow.data(), ns);
++        double qms = 0, pms = 0;
++        const f32 *pin[1] = {xrow.data()}; f32 *pout[1] = {qkv.data()};
++        ok = g_qnn.run(g_qnn_pre[b], pin, pout, &qms);
++        if (ok) {
++          zqnn::rows_to_crouton(qkv.data(), (uint16_t *)(blob.p + meta[M_Q]), ntok, NCB, DIM);
++          zqnn::rows_to_crouton(qkv.data() + (size_t)ntok * DIM, (uint16_t *)(blob.p + meta[M_K]), ntok, NCB, DIM);
++          zqnn::rows_to_crouton(qkv.data() + (size_t)ntok * 2 * DIM, (uint16_t *)(blob.p + meta[M_V]), ntok, NCB, DIM);
++          memcpy(blob.p + meta[M_MOD], mod, 6 * DIM * sizeof(f32));
++          sync_clean(blob);
++          int mode_save = meta[M_MODE]; meta[M_MODE] = 31;
++          ok = (call_block(meta, w, blob, mod, bt) == 0);
++          meta[M_MODE] = mode_save;
++          if (ok) {
++            sync_inval(blob);
++            zqnn::crouton_to_rows((const uint16_t *)(blob.p + meta[M_O]), orow.data(), ntok, NCB, DIM);
++            const f32 *qin[2] = {orow.data(), xrow.data()}; f32 *qout[1] = {yrow.data()};
++            ok = g_qnn.run(g_qnn_post[b], qin, qout, &pms);
++            if (ok) {
++              rows_to_x32(yrow.data(), ntok, DIM, (f32 *)(blob.p + meta[M_X]), ns);
++              sync_clean(blob);
++              fprintf(stderr, "ZQNN pk=%d ntok=%d pre=%.2fms post=%.2fms\n", pk, ntok, qms, pms);
++            }
++          }
++        }
++      } else {
++        ok = (call_block(meta, w, blob, mod, bt) == 0);
++      }
++    } else {
++      ok = (call_block(meta, w, blob, mod, bt) == 0);
++    }
+     if (g_prof && ok) {
+       double tt[10], sum = 0; for (int i = 0; i < 10; i++) { tt[i] = bt[i] / 1000.0; sum += tt[i]; }
+       fprintf(stderr, "ZT pk=%02d tot=%.1fms ln=%.1f qkv=%.1f attn=%.1f o=%.1f ran=%.1f fln=%.1f ug=%.1f dn=%.1f rfn=%.1f | as=%.1f qk=%.1f pv=%.1f sc=%.1f wt=%.1f fl=%.1f\n",
+@@ -786,10 +837,30 @@ int main(int argc, char **argv) {
+   { const char *v; if ((v = getenv("ZIMAGE_LOWRES"))) { g_lowres = atoi(v); if (g_lowres < 1) g_lowres = 1; if (g_lowres > 4) g_lowres = 4; } }
+   { const char *v; if ((v = getenv("ZIMAGE_LOWRES_FULL_SIGMA"))) g_lowres_full_sigma = atof(v); }
+   { const char *v; if ((v = getenv("ZIMAGE_LOWRES_X0_MIX"))) { g_lowres_x0_mix = atof(v); if (g_lowres_x0_mix < 0) g_lowres_x0_mix = 0; if (g_lowres_x0_mix > 1) g_lowres_x0_mix = 1; } }
++  { const char *v = getenv("NM_ZIMAGE_QNN_MIX"); g_qnn_mix = v && atoi(v) > 0; }
++  { const char *v = getenv("NM_ZIMAGE_QNN_CTX"); if (v) g_qnn_ctxdir = v; }
++  { const char *v = getenv("NM_ZIMAGE_QNN_BLOCKS");
++    if (v) { std::istringstream ss(v); std::string s; while (std::getline(ss, s, ',')) if (!s.empty()) g_qnn_blocks.push_back(atoi(s.c_str())); }
++    else g_qnn_blocks.push_back(0);
++  }
+   rpcmem_init();
+   struct remote_rpc_control_unsigned_module ud = {CDSP_DOMAIN_ID, 1};
+   remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &ud, sizeof ud);
+   if (mega_open(mega_URI CDSP_DOMAIN, &g_h)) { fprintf(stderr, "mega_open failed\n"); return 1; }
++  if (g_qnn_mix) {
++    const char *qdir = getenv("NM_ZIMAGE_QNN_DIR");
++    std::string rt = qdir ? qdir : "/data/user/0/com.abrah.nightmare/files/qnnruntime";
++    if (!g_qnn.init(rt, rt + "/libQnnHtp.so", rt + "/libQnnSystem.so")) {
++      fprintf(stderr, "QNNMIX init failed; falling back to pure HMX\n"); g_qnn_mix = false;
++    } else {
++      const char *sz[2] = {"384", "1152"};
++      for (int b = 0; b < 2; b++) {
++        g_qnn.load(g_qnn_ctxdir + "/qnn_pre_" + sz[b] + ".bin", g_qnn_pre[b]);
++        g_qnn.load(g_qnn_ctxdir + "/qnn_post_" + sz[b] + ".bin", g_qnn_post[b]);
++      }
++      if (!g_qnn_pre[0].ready && !g_qnn_pre[1].ready) { fprintf(stderr, "QNNMIX no contexts; pure HMX\n"); g_qnn_mix = false; }
++    }
++  }
+   printf("ready\n");
+   // argv: PACKDIR --serve ROOT
+   std::string packdir = argc > 1 ? argv[1] : "";
