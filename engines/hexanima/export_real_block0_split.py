@@ -90,9 +90,9 @@ def rms_mod_nodes(name, xin, w, sc, sh, out):
         helper.make_node("Mul", [name + "_n", name + "_1psc"], [name + "_m"]),
         helper.make_node("Add", [name + "_m", sh], [out])]
 
-def write_model(nodes, name, ins, outs, inits, calib_x):
+def write_model(nodes, name, ins, outs, inits, calib_x, ninputs=1):
     g = helper.make_graph(nodes, name, ins, outs,
-                          [numpy_helper.from_array(v.astype(np.float32), k) for k, v in inits.items()])
+                          [numpy_helper.from_array(v, k) for k, v in inits.items()])
     m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 13)], ir_version=8)
     m.producer_name = "qnn-probe-real-block0-split"
     onnx.checker.check_model(m)
@@ -103,10 +103,11 @@ def write_model(nodes, name, ins, outs, inits, calib_x):
         if a.shape[1] < 8: a = calib_x
         p = os.path.join(OUT, f"calib_{name}_{i}.raw")
         np.ascontiguousarray(a).tofile(p)
-        calib.append(p)
+        # QAIRT --input_list: one line per calibration draw, one path per graph input.
+        calib.append(" ".join([p] * ninputs))
     with open(os.path.join(OUT, f"calib_{name}.txt"), "w") as f:
         f.write("\n".join(calib) + "\n")
-    print(f"{name}: nodes={len(nodes)}", flush=True)
+    print(f"{name}: nodes={len(nodes)} ninputs={ninputs}", flush=True)
 
 base_inits = {"eps": np.array(EPS, np.float32), "one": np.array(1.0, np.float32),
               "starts0": np.array([0, 0, 0], np.int64), "axes012": np.array([0, 1, 2], np.int64),
@@ -148,4 +149,4 @@ write_model(post_nodes, f"qnn_post_{S}",
             [helper.make_tensor_value_info("attn_in", TensorProto.FLOAT, [1, S, DIM]),
              helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, S, DIM])],
             [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, S, DIM])],
-            post_inits, x0)
+            post_inits, x0, ninputs=2)
