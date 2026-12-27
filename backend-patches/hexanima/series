@@ -17,3 +17,6 @@
 021-zimage-host-prof.patch
 022-zimage-mod-precompute.patch
 026-zimage-qnn-mix.patch
+
+# 027 diagnostic: 2MB VTCM split for QNN+HMX coexistence probe
+027-zimage-vtcm2-diag.patch

@@ -1,0 +1,11 @@
+--- a/zimage/hexagon/mega/blk.c
++++ b/zimage/hexagon/mega/blk.c
+@@ -248,7 +248,7 @@
+   HAP_compute_res_attr_set_vtcm_param(&attr, want, 1); HAP_compute_res_attr_set_hmx_param(&attr, 1);
+   g_ctx = HAP_compute_res_acquire(&attr, 5000000);
+   if (!g_ctx) {
+-    want = 4u << 20;
++    want = 2u << 20;  /* 027 diag: split 4MB VTCM with QNN vtcm_mb=2 */
+     HAP_compute_res_attr_init(&attr);
+     HAP_compute_res_attr_set_vtcm_param(&attr, want, 1); HAP_compute_res_attr_set_hmx_param(&attr, 1);
+     g_ctx = HAP_compute_res_acquire(&attr, 5000000);
