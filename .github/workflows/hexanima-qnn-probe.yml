@@ -173,6 +173,9 @@ jobs:
             cp qnn_pre_1152.onnx qnn_pre_1152_v2.onnx
             cp calib_qnn_pre_1152.txt calib_qnn_pre_1152_v2.txt
             build_one "qnn_pre_1152_v2" "calib_qnn_pre_1152_v2.txt" "x qkv" 2
+            cp qnn_post_1152.onnx qnn_post_1152_v2.onnx
+            cp calib_qnn_post_1152.txt calib_qnn_post_1152_v2.txt
+            build_one "qnn_post_1152_v2" "calib_qnn_post_1152_v2.txt" "attn_in x y" 2
             echo "::endgroup::"
             echo "::group::multi-shape shared-weight context attempt"
             printf '{"graphs":[{"vtcm_mb":4,"graph_names":["qnn_pre_384","qnn_pre_1152","qnn_pre_4224"],"O":3.0}],"devices":[{"dsp_arch":"v69","soc_model":0,"cores":[{"perf_profile":"burst","rpc_control_latency":100}]}]}\n' > htp_config_multi.json
