@@ -222,7 +222,12 @@ class Mix {
     Qnn_ErrorHandle_t er = qi.graphExecute(g.graph, g.in.data(), (uint32_t)g.in.size(),
                                            g.out.data(), (uint32_t)g.out.size(), nullptr, nullptr);
     if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (er != QNN_SUCCESS) { fprintf(stderr, "QNNMIX graphExecute 0x%lx\n", (unsigned long)er); return false; }
+    if (er != QNN_SUCCESS) {
+      fprintf(stderr, "QNNMIX graphExecute 0x%lx nin=%zu nout=%zu in0bytes=%u out0bytes=%u\n",
+              (unsigned long)er, g.in.size(), g.out.size(),
+              g.in.empty() ? 0u : (uint32_t)g.ibuf[0].size(), g.out.empty() ? 0u : (uint32_t)g.obuf[0].size());
+      return false;
+    }
     for (size_t i = 0; i < outs.size(); i++)
       memcpy(outs[i], g.obuf[i].data(), g.obuf[i].size());
     return true;
