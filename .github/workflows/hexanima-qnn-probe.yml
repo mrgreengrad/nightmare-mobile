@@ -19,7 +19,7 @@ on:
         description: "l0 = single MatMul, l1a = multi-MatMul+AdaLN chain, l1b = isolated rope/qkv_split/attn, real0 = real-weight block0"
         default: "l0"
         type: choice
-        options: [l0, l1a, l1b, real0, real0split]
+        options: [l0, l1a, l1b, real0, real0split, share]
 
 permissions:
   contents: read
@@ -93,15 +93,15 @@ jobs:
           LIB=$QAIRT_ROOT/lib/x86_64-linux-clang
           W="$RUNNER_TEMP/ctx"; mkdir -p "$W/out"; cd "$W"
           build_one() {
-            local N="$1" CALIB="$2" IODATA="${3:-x y}"
+            local N="$1" CALIB="$2" IODATA="${3:-x y}" VTCM="${4:-4}"
             echo "::group::$N converter + w8a8 quantizer"
             qairt-converter --onnx_no_simplification --input_network "$N.onnx" --output_path "$N.dlc" --preserve_io_datatype $IODATA
             qairt-quantizer --input_dlc "$N.dlc" --output_dlc "${N}_int.dlc" --input_list "$CALIB" \
               --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 32 --preserve_io_datatype
             cp "${N}_int.dlc" "$N.dlc"
             echo "::endgroup::"
-            echo "::group::$N context binary (v69, soc 0, vtcm 4)"
-            printf '{"graphs":[{"vtcm_mb":4,"graph_names":["%s"],"O":3.0}],"devices":[{"dsp_arch":"v69","soc_model":0,"cores":[{"perf_profile":"burst","rpc_control_latency":100}]}]}\n' "$N" > "htp_config_$N.json"
+            echo "::group::$N context binary (v69, soc 0, vtcm $VTCM)"
+            printf '{"graphs":[{"vtcm_mb":%s,"graph_names":["%s"],"O":3.0}],"devices":[{"dsp_arch":"v69","soc_model":0,"cores":[{"perf_profile":"burst","rpc_control_latency":100}]}]}\n' "$VTCM" "$N" > "htp_config_$N.json"
             printf '{"backend_extensions":{"shared_library_path":"libQnnHtpNetRunExtensions.so","config_file_path":"%s/htp_config_%s.json"}}\n' "$PWD" "$N" > "htp_backend_$N.json"
             qnn-context-binary-generator --dlc_path "$N.dlc" --model "$LIB/libQnnModelDlc.so" --backend "$LIB/libQnnHtp.so" \
               --output_dir out --binary_file "$N" --config_file "htp_backend_$N.json" --log_level info 2>&1 | tee "$N.finalize.log"
@@ -155,6 +155,40 @@ jobs:
             fi
           done
 
+          if [ "$LEVEL" = "share" ]; then
+            echo "::group::generator help (multi-dlc / shared weights)"
+            qnn-context-binary-generator --help 2>&1 | grep -iE "dlc|graph|share|weight|config" | head -60 || true
+            echo "::endgroup::"
+            for S in 384 1152 4224; do
+              N="qnn_pre_$S"
+              echo "::group::$N export + quantize"
+              python -I "$GITHUB_WORKSPACE/engines/hexanima/export_real_block0_split.py" "$S" "$PWD" "$GITHUB_WORKSPACE/engines/hexanima"
+              qairt-converter --onnx_no_simplification --input_network "$N.onnx" --output_path "$N.dlc" --preserve_io_datatype x qkv
+              qairt-quantizer --input_dlc "$N.dlc" --output_dlc "${N}_int.dlc" --input_list "calib_$N.txt" \
+                --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 32 --preserve_io_datatype
+              cp "${N}_int.dlc" "$N.dlc"
+              echo "::endgroup::"
+            done
+            echo "::group::vtcm_mb=2 probe on 1152"
+            cp qnn_pre_1152.onnx qnn_pre_1152_v2.onnx
+            cp calib_qnn_pre_1152.txt calib_qnn_pre_1152_v2.txt
+            build_one "qnn_pre_1152_v2" "calib_qnn_pre_1152_v2.txt" "x qkv" 2
+            echo "::endgroup::"
+            echo "::group::multi-shape shared-weight context attempt"
+            printf '{"graphs":[{"vtcm_mb":4,"graph_names":["qnn_pre_384","qnn_pre_1152","qnn_pre_4224"],"O":3.0}],"devices":[{"dsp_arch":"v69","soc_model":0,"cores":[{"perf_profile":"burst","rpc_control_latency":100}]}]}\n' > htp_config_multi.json
+            printf '{"backend_extensions":{"shared_library_path":"libQnnHtpNetRunExtensions.so","config_file_path":"%s/htp_config_multi.json"}}\n' "$PWD" > htp_backend_multi.json
+            qnn-context-binary-generator \
+              --dlc_path qnn_pre_384.dlc --dlc_path qnn_pre_1152.dlc --dlc_path qnn_pre_4224.dlc \
+              --model "$LIB/libQnnModelDlc.so" --backend "$LIB/libQnnHtp.so" \
+              --output_dir out --binary_file share_multi --config_file htp_backend_multi.json --log_level info 2>&1 | tee share_multi.finalize.log || true
+            if [ -f out/share_multi.bin ]; then
+              cp out/share_multi.bin share_multi.bin
+              qnn-context-binary-utility --context_binary share_multi.bin --json_file share_multi.info.json >/dev/null
+              python -c "import json; j=json.load(open('share_multi.info.json')); print('SHARE_GRAPHS',len(j['info']['graphs'])); [print(' ',g['info']['graphName'],g['info']['graphBlobInfoV2']['constSize']) for g in j['info']['graphs']]"
+            fi
+            echo "::endgroup::"
+          fi
+
       - uses: actions/upload-artifact@v4
         with:
           name: hexanima-qnn-probe-logs
@@ -163,6 +197,7 @@ jobs:
             ${{ runner.temp }}/ctx/probe_*.finalize.log
             ${{ runner.temp }}/ctx/qnn_*.info.json
             ${{ runner.temp }}/ctx/qnn_*.finalize.log
+            ${{ runner.temp }}/ctx/share_multi.*
             ${{ runner.temp }}/ctx/golden_*.bin
             ${{ runner.temp }}/ctx/input_*.bin
       - uses: actions/upload-artifact@v4
@@ -171,12 +206,14 @@ jobs:
           path: |
             ${{ runner.temp }}/ctx/probe_*_384.bin
             ${{ runner.temp }}/ctx/qnn_*_384.bin
+            ${{ runner.temp }}/ctx/share_multi.bin
       - uses: actions/upload-artifact@v4
         with:
           name: hexanima-qnn-probe-ctx1152
           path: |
             ${{ runner.temp }}/ctx/probe_*_1152.bin
             ${{ runner.temp }}/ctx/qnn_*_1152.bin
+            ${{ runner.temp }}/ctx/qnn_*_v2.bin
       - uses: actions/upload-artifact@v4
         if: env.LEVEL == 'real0split'
         with:
