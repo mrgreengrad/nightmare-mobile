@@ -33,7 +33,7 @@ index c25883c..bde6d94 100644
    k_rms_prep(LM, LN, gain + 256, sh_a, sc_a);              /* attn_norm1 */
    pool_run(p_ln, &P); TICK();
 diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
-index 4e84d96..25b6778 100644
+index 4e84d96..cc944c8 100644
 --- a/zimage/zimagerun/zimagerun.cpp
 +++ b/zimage/zimagerun/zimagerun.cpp
 @@ -41,6 +41,7 @@ extern "C" {
@@ -110,7 +110,7 @@ index 4e84d96..25b6778 100644
      if (g_prof && ok) {
        double tt[10], sum = 0; for (int i = 0; i < 10; i++) { tt[i] = bt[i] / 1000.0; sum += tt[i]; }
        fprintf(stderr, "ZT pk=%02d tot=%.1fms ln=%.1f qkv=%.1f attn=%.1f o=%.1f ran=%.1f fln=%.1f ug=%.1f dn=%.1f rfn=%.1f | as=%.1f qk=%.1f pv=%.1f sc=%.1f wt=%.1f fl=%.1f\n",
-@@ -786,10 +837,30 @@ int main(int argc, char **argv) {
+@@ -786,10 +837,43 @@ int main(int argc, char **argv) {
    { const char *v; if ((v = getenv("ZIMAGE_LOWRES"))) { g_lowres = atoi(v); if (g_lowres < 1) g_lowres = 1; if (g_lowres > 4) g_lowres = 4; } }
    { const char *v; if ((v = getenv("ZIMAGE_LOWRES_FULL_SIGMA"))) g_lowres_full_sigma = atof(v); }
    { const char *v; if ((v = getenv("ZIMAGE_LOWRES_X0_MIX"))) { g_lowres_x0_mix = atof(v); if (g_lowres_x0_mix < 0) g_lowres_x0_mix = 0; if (g_lowres_x0_mix > 1) g_lowres_x0_mix = 1; } }
@@ -121,8 +121,15 @@ index 4e84d96..25b6778 100644
 +    else g_qnn_blocks.push_back(0);
 +  }
    rpcmem_init();
-   struct remote_rpc_control_unsigned_module ud = {CDSP_DOMAIN_ID, 1};
-   remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &ud, sizeof ud);
+-  struct remote_rpc_control_unsigned_module ud = {CDSP_DOMAIN_ID, 1};
+-  remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &ud, sizeof ud);
++  // 026 diag: unsigned-module session control is for the CDSP mega skel; when
++  // QNN HTP is co-resident it can leave the DSP transport in a state where
++  // graphExecute fails with 0x3eb (1003, system-level error).
++  if (!g_qnn_mix) {
++    struct remote_rpc_control_unsigned_module ud = {CDSP_DOMAIN_ID, 1};
++    remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &ud, sizeof ud);
++  }
    if (mega_open(mega_URI CDSP_DOMAIN, &g_h)) { fprintf(stderr, "mega_open failed\n"); return 1; }
 +  if (g_qnn_mix) {
 +    const char *qdir = getenv("NM_ZIMAGE_QNN_DIR");
@@ -136,6 +143,14 @@ index 4e84d96..25b6778 100644
 +        g_qnn.load(g_qnn_ctxdir + "/qnn_post_" + sz[b] + ".bin", g_qnn_post[b]);
 +      }
 +      if (!g_qnn_pre[0].ready && !g_qnn_pre[1].ready) { fprintf(stderr, "QNNMIX no contexts; pure HMX\n"); g_qnn_mix = false; }
++      if (g_qnn_mix && getenv("NM_ZIMAGE_QNN_DIAG")) {
++        std::vector<f32> d((size_t)1152 * 3840, 0.01f), o((size_t)1152 * 11520, 0.f);
++        std::vector<const f32 *> din = {d.data()}; std::vector<f32 *> dout = {o.data()};
++        double dms = 0;
++        bool dok = g_qnn.run(g_qnn_pre[1], din, dout, &dms);
++        fprintf(stderr, "QNNDIAG pre1152 ok=%d ms=%.2f out0=%.4f\n", (int)dok, dms, o[0]);
++        fflush(stderr);
++      }
 +    }
 +  }
    printf("ready\n");
