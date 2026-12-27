@@ -72,8 +72,17 @@ WugT = np.ascontiguousarray(Wug.T)
 WdnT = np.ascontiguousarray(W2.T)
 print("real layer0 weights loaded", flush=True)
 
-x0 = np.fromfile(os.path.join(DATA, f"probe_data_x_{S}.bin"), dtype=np.float32).reshape(1, S, DIM)
-mod = np.fromfile(os.path.join(DATA, f"probe_data_mod_{S}.bin"), dtype=np.float32).reshape(6, DIM)
+xp = os.path.join(DATA, f"probe_data_x_{S}.bin")
+mp = os.path.join(DATA, f"probe_data_mod_{S}.bin")
+if not os.path.isfile(xp) and S == 4224:
+    # 1024² full-res calibration distribution: tile the real seed-8848 1152-token
+    # trajectory (Web upload limit is 25 MB/file, so generate it in CI).
+    x1152 = np.fromfile(os.path.join(DATA, "probe_data_x_1152.bin"), dtype=np.float32).reshape(1152, DIM)
+    np.concatenate([x1152, x1152, x1152, x1152], 0)[:S].tofile(xp)
+if not os.path.isfile(mp) and S == 4224:
+    np.fromfile(os.path.join(DATA, "probe_data_mod_1152.bin"), dtype=np.float32).tofile(mp)
+x0 = np.fromfile(xp, dtype=np.float32).reshape(1, S, DIM)
+mod = np.fromfile(mp, dtype=np.float32).reshape(6, DIM)
 sh_a, sc_a, gt_a, sh_f, sc_f, gt_f = [m[None, None, :] for m in mod]
 
 def rms_nodes(name, xin, w, out):
