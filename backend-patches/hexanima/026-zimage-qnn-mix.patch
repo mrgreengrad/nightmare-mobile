@@ -33,7 +33,7 @@ index c25883c..bde6d94 100644
    k_rms_prep(LM, LN, gain + 256, sh_a, sc_a);              /* attn_norm1 */
    pool_run(p_ln, &P); TICK();
 diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
-index 4e84d96..cc944c8 100644
+index 4e84d96..2db669a 100644
 --- a/zimage/zimagerun/zimagerun.cpp
 +++ b/zimage/zimagerun/zimagerun.cpp
 @@ -41,6 +41,7 @@ extern "C" {
@@ -54,7 +54,7 @@ index 4e84d96..cc944c8 100644
 +static std::string g_qnn_ctxdir;
 +static std::vector<int> g_qnn_blocks;
 +static zqnn::Mix g_qnn;
-+static zqnn::Graph g_qnn_pre[2], g_qnn_post[2];
++static zqnn::Graph g_qnn_pre[3], g_qnn_post[3];
 +static bool g_qnn_is_mixed(int pk) {
 +  for (int b : g_qnn_blocks) if (b == pk) return true;
 +  return false;
@@ -62,7 +62,7 @@ index 4e84d96..cc944c8 100644
  struct HProf { double mod = 0, blob_sync = 0, blob_sync2 = 0, map = 0, invoke = 0, inv = 0, load = 0, wsync = 0, wait = 0, r2x = 0, x2r = 0; int blocks = 0; };
  static HProf g_hp;                // each field written by one thread only (loader vs main)
  static void dump_file(const char *name, const void *p, size_t n) {
-@@ -470,7 +482,46 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
+@@ -470,7 +482,47 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
      // (The old `if (!call_block())` dump branch was correct; this refactor broke it,
      // causing every run_blocks to stop after the first block -> 29 layers skipped.)
      int bt[32]; memset(bt, 0, sizeof bt);
@@ -70,8 +70,9 @@ index 4e84d96..cc944c8 100644
 +    bool ok = false;
 +    if (g_qnn_mix && g_qnn.ready && g_qnn_is_mixed(pk)) {
 +      // 026: hybrid QNN W8A8 (QKV/O/FFN) + HMX RoPE/Attn (blk.c M_MODE=31).
-+      // Bucket 0 = seq<=384 (LOWRES steps), bucket 1 = seq>384 (full-res steps).
-+      const int b = (ntok <= 384) ? 0 : 1;
++      // Bucket 0 = 384 (512² LOWRES), 1 = 1152 (512² full / 1024² LOWRES),
++      // 2 = 4224 (1024² full). All three shapes occur in the app's real runs.
++      const int b = (ntok <= 384) ? 0 : (ntok <= 1152 ? 1 : 2);
 +      const int NCB = 120, DIM = 3840;
 +      if (g_qnn_pre[b].ready && g_qnn_post[b].ready) {
 +        std::vector<f32> xrow((size_t)ntok * DIM), qkv((size_t)ntok * 3 * DIM),
@@ -110,7 +111,7 @@ index 4e84d96..cc944c8 100644
      if (g_prof && ok) {
        double tt[10], sum = 0; for (int i = 0; i < 10; i++) { tt[i] = bt[i] / 1000.0; sum += tt[i]; }
        fprintf(stderr, "ZT pk=%02d tot=%.1fms ln=%.1f qkv=%.1f attn=%.1f o=%.1f ran=%.1f fln=%.1f ug=%.1f dn=%.1f rfn=%.1f | as=%.1f qk=%.1f pv=%.1f sc=%.1f wt=%.1f fl=%.1f\n",
-@@ -786,10 +837,43 @@ int main(int argc, char **argv) {
+@@ -786,7 +838,38 @@ int main(int argc, char **argv) {
    { const char *v; if ((v = getenv("ZIMAGE_LOWRES"))) { g_lowres = atoi(v); if (g_lowres < 1) g_lowres = 1; if (g_lowres > 4) g_lowres = 4; } }
    { const char *v; if ((v = getenv("ZIMAGE_LOWRES_FULL_SIGMA"))) g_lowres_full_sigma = atof(v); }
    { const char *v; if ((v = getenv("ZIMAGE_LOWRES_X0_MIX"))) { g_lowres_x0_mix = atof(v); if (g_lowres_x0_mix < 0) g_lowres_x0_mix = 0; if (g_lowres_x0_mix > 1) g_lowres_x0_mix = 1; } }
@@ -121,38 +122,31 @@ index 4e84d96..cc944c8 100644
 +    else g_qnn_blocks.push_back(0);
 +  }
    rpcmem_init();
--  struct remote_rpc_control_unsigned_module ud = {CDSP_DOMAIN_ID, 1};
--  remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &ud, sizeof ud);
-+  // 026 diag: unsigned-module session control is for the CDSP mega skel; when
-+  // QNN HTP is co-resident it can leave the DSP transport in a state where
-+  // graphExecute fails with 0x3eb (1003, system-level error).
-+  if (!g_qnn_mix) {
-+    struct remote_rpc_control_unsigned_module ud = {CDSP_DOMAIN_ID, 1};
-+    remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &ud, sizeof ud);
-+  }
-   if (mega_open(mega_URI CDSP_DOMAIN, &g_h)) { fprintf(stderr, "mega_open failed\n"); return 1; }
++  // 026: initialize QNN HTP BEFORE the CDSP unsigned-module session control and
++  // mega_open, so QNN claims its HTP/VTCM resources first. (mega skel requires
++  // remote_session_control(CDSP_DOMAIN_ID) to load on v69.)
 +  if (g_qnn_mix) {
 +    const char *qdir = getenv("NM_ZIMAGE_QNN_DIR");
 +    std::string rt = qdir ? qdir : "/data/user/0/com.abrah.nightmare/files/qnnruntime";
 +    if (!g_qnn.init(rt, rt + "/libQnnHtp.so", rt + "/libQnnSystem.so")) {
 +      fprintf(stderr, "QNNMIX init failed; falling back to pure HMX\n"); g_qnn_mix = false;
++    } else if (getenv("NM_ZIMAGE_QNN_DIAG")) {
++      g_qnn.load(g_qnn_ctxdir + "/qnn_pre_1152.bin", g_qnn_pre[1]);
++      std::vector<f32> d((size_t)1152 * 3840, 0.01f), o((size_t)1152 * 11520, 0.f);
++      std::vector<const f32 *> din = {d.data()}; std::vector<f32 *> dout = {o.data()};
++      double dms = 0;
++      bool dok = g_qnn.run(g_qnn_pre[1], din, dout, &dms);
++      fprintf(stderr, "QNNDIAG pre1152 ok=%d ms=%.2f out0=%.4f\n", (int)dok, dms, o[0]);
++      fflush(stderr);
 +    } else {
-+      const char *sz[2] = {"384", "1152"};
-+      for (int b = 0; b < 2; b++) {
++      const char *sz[3] = {"384", "1152", "4224"};
++      for (int b = 0; b < 3; b++) {
 +        g_qnn.load(g_qnn_ctxdir + "/qnn_pre_" + sz[b] + ".bin", g_qnn_pre[b]);
 +        g_qnn.load(g_qnn_ctxdir + "/qnn_post_" + sz[b] + ".bin", g_qnn_post[b]);
 +      }
-+      if (!g_qnn_pre[0].ready && !g_qnn_pre[1].ready) { fprintf(stderr, "QNNMIX no contexts; pure HMX\n"); g_qnn_mix = false; }
-+      if (g_qnn_mix && getenv("NM_ZIMAGE_QNN_DIAG")) {
-+        std::vector<f32> d((size_t)1152 * 3840, 0.01f), o((size_t)1152 * 11520, 0.f);
-+        std::vector<const f32 *> din = {d.data()}; std::vector<f32 *> dout = {o.data()};
-+        double dms = 0;
-+        bool dok = g_qnn.run(g_qnn_pre[1], din, dout, &dms);
-+        fprintf(stderr, "QNNDIAG pre1152 ok=%d ms=%.2f out0=%.4f\n", (int)dok, dms, o[0]);
-+        fflush(stderr);
-+      }
++      if (!g_qnn_pre[0].ready && !g_qnn_pre[1].ready && !g_qnn_pre[2].ready) { fprintf(stderr, "QNNMIX no contexts; pure HMX\n"); g_qnn_mix = false; }
 +    }
 +  }
-   printf("ready\n");
-   // argv: PACKDIR --serve ROOT
-   std::string packdir = argc > 1 ? argv[1] : "";
+   struct remote_rpc_control_unsigned_module ud = {CDSP_DOMAIN_ID, 1};
+   remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &ud, sizeof ud);
+   if (mega_open(mega_URI CDSP_DOMAIN, &g_h)) { fprintf(stderr, "mega_open failed\n"); return 1; }
