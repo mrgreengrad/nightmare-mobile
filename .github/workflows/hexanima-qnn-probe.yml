@@ -107,9 +107,17 @@ jobs:
               --output_dir out --binary_file "$N" --config_file "htp_backend_$N.json" --log_level info 2>&1 | tee "$N.finalize.log"
             cp "out/$N.bin" "$N.bin"
             qnn-context-binary-utility --context_binary "$N.bin" --json_file "$N.info.json" >/dev/null
-            python -c "import json,sys; j=json.load(open(sys.argv[1])); print(json.dumps(j)[:1200])" "$N.info.json"
+              python -c "import json,sys; j=json.load(open(sys.argv[1])); print(json.dumps(j)[:1200])" "$N.info.json"
             echo "::endgroup::"
           }
+          if [ "$LEVEL" = "real0split" ]; then
+            S=4224
+            echo "::group::qnn_pre_$S / qnn_post_$S export (real layer0 weights)"
+            python -I "$GITHUB_WORKSPACE/engines/hexanima/export_real_block0_split.py" "$S" "$PWD" "$GITHUB_WORKSPACE/engines/hexanima"
+            echo "::endgroup::"
+            build_one "qnn_pre_$S" "calib_qnn_pre_$S.txt" "x qkv"
+            build_one "qnn_post_$S" "calib_qnn_post_$S.txt" "attn_in x y"
+          fi
           for S in 384 1152; do
             if [ "$LEVEL" = "real0split" ]; then
               echo "::group::qnn_pre_$S / qnn_post_$S export (real layer0 weights)"
@@ -169,6 +177,11 @@ jobs:
           path: |
             ${{ runner.temp }}/ctx/probe_*_1152.bin
             ${{ runner.temp }}/ctx/qnn_*_1152.bin
+      - uses: actions/upload-artifact@v4
+        if: env.LEVEL == 'real0split'
+        with:
+          name: hexanima-qnn-probe-ctx4224
+          path: ${{ runner.temp }}/ctx/qnn_*_4224.bin
 
   runner:
     runs-on: ubuntu-latest
