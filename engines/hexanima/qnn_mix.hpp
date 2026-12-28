@@ -217,7 +217,7 @@ class Mix {
   // resources are free for the unsigned mega skel (v69 mutual exclusion).
   void releaseAll(Graph *pre, Graph *post, int n, Graph *extra = nullptr) {
     auto drop = [&](Graph *g) {
-      if (g->ctx && qi.contextFree) qi.contextFree(g->ctx);
+      if (g->ctx && qi.contextFree) qi.contextFree(g->ctx, nullptr);
       g->ctx = nullptr; g->graph = nullptr; g->ready = false;
       g->in.clear(); g->out.clear(); g->ibuf.clear(); g->obuf.clear();
     };
