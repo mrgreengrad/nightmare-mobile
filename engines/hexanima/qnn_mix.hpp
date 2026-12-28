@@ -213,6 +213,22 @@ class Mix {
     return true;
   }
 
+  // Full teardown: release QNN contexts, device and backend so the CDSP HMX
+  // resources are free for the unsigned mega skel (v69 mutual exclusion).
+  void releaseAll(Graph *pre, Graph *post, int n, Graph *extra = nullptr) {
+    auto drop = [&](Graph *g) {
+      if (g->ctx && qi.contextFree) qi.contextFree(g->ctx);
+      g->ctx = nullptr; g->graph = nullptr; g->ready = false;
+      g->in.clear(); g->out.clear(); g->ibuf.clear(); g->obuf.clear();
+    };
+    for (int i = 0; i < n; i++) { drop(&pre[i]); drop(&post[i]); }
+    if (extra) drop(extra);
+    if (device && qi.deviceFree) qi.deviceFree(device);
+    if (backend && qi.backendFree) qi.backendFree(backend);
+    device = nullptr; backend = nullptr; ready = false;
+    fprintf(stderr, "QNNMIX teardown done\n");
+  }
+
   // ins/outs are fp32 row-major; QNN tensor IO is fp32 (preserve_io_datatype).
   bool run(Graph &g, const std::vector<const float *> &ins, std::vector<float *> &outs, double *ms = nullptr) {
     if (!g.ready || ins.size() != g.in.size() || outs.size() != g.out.size()) return false;
