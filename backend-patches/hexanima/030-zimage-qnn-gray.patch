@@ -60,6 +60,7 @@ index 4e84d96..0ce4540 100644
 +    qnn_gray_release(); return false;
 +  }
 +  g_qnn.gm_lookup_ = &g_qnn_graphs;
++  fprintf(stderr, "QNNGRAY loaded graphs=%zu\n", g_qnn_graphs.size()); fflush(stderr);
 +  return true;
 +}
  static bool g_hprof = false;      // 021: ZIMAGE_HPROF, host-side timing breakdown (opt-in)
@@ -72,19 +73,15 @@ index 4e84d96..0ce4540 100644
 -    meta[M_FIRST] = bi == 0 ? 1 : 0; meta[M_REL] = bi + 1 == (int)blocks.size() ? 1 : 0;
 +    const int bkt = (ntok <= 384) ? 384 : (ntok <= 1152 ? 1152 : 4224);
 +    char gname[64]; snprintf(gname, sizeof gname, "b%02d_%d", pk, bkt);
++    // g_qnn_graphs is only populated inside qnn_gray_ensure(), which is called
++    // lazily on the first QNN block -> consulting it here made use_qnn always false.
 +    auto next_is_qnn = [&](int j) {
 +      if (!g_qnn_gray || j >= (int)blocks.size() || !g_qnn_blocks.count(blocks[j])) return false;
 +      const int nb = (ntok <= 384) ? 384 : (ntok <= 1152 ? 1152 : 4224);
-+      char ng[64]; snprintf(ng, sizeof ng, "b%02d_%d", blocks[j], nb);
-+      return g_qnn_graphs.count(ng) > 0;
++      return nb == 384 || nb == 1152 || nb == 4224;
 +    };
 +    const bool use_qnn = g_qnn_gray && g_qnn_blocks.count(pk) && next_is_qnn(bi);
-+    bool prev_qnn = false;
-+    if (g_qnn_gray && bi > 0 && g_qnn_blocks.count(blocks[bi - 1])) {
-+      const int pb = (ntok <= 384) ? 384 : (ntok <= 1152 ? 1152 : 4224);
-+      char png[64]; snprintf(png, sizeof png, "b%02d_%d", blocks[bi - 1], pb);
-+      prev_qnn = g_qnn_graphs.count(png) > 0;
-+    }
++    const bool prev_qnn = g_qnn_gray && bi > 0 && g_qnn_blocks.count(blocks[bi - 1]);
 +    meta[M_FIRST] = (bi == 0 || prev_qnn) ? 1 : 0;
 +    // Force HMX VTCM release before a QNN block so QNN can claim CDSP resources.
 +    meta[M_REL] = (bi + 1 == (int)blocks.size() || next_is_qnn(bi + 1)) ? 1 : 0;
