@@ -176,9 +176,8 @@ def rms_mod_nodes(name, xin, w, sc, sh, out):
     add("Add", [name + "_m", sh], [out])
 
 if DYNAMIC:
-    inits["cos"] = np.broadcast_to(cos[:, None, :], (S, NHEAD, 64)).copy()
-    inits["sin"] = np.broadcast_to(sin[:, None, :], (S, NHEAD, 64)).copy()
-    inits["mod"] = mod.reshape(6 * DIM)
+    # cos/sin/mod are graph inputs; putting them in `inits` too makes ONNX/QNN
+    # treat them as baked constants and drop the 3 dynamic inputs.
     # split the 6-slot modulation vector into named scalars
     for nm, sl in [("sh_a", 0), ("sc_a", 1), ("gt_a", 2), ("sh_f", 3), ("sc_f", 4), ("gt_f", 5)]:
         add("Slice", ["mod", "ms_" + nm, "me_" + nm, "ma_" + nm], [nm])
