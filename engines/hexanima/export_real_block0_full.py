@@ -127,8 +127,6 @@ inits = {
     "Wqkv": np.ascontiguousarray(Wqkv.T), "Wo": np.ascontiguousarray(Wo.T),
     "Wug": np.ascontiguousarray(Wug.T), "Wdn": np.ascontiguousarray(W2.T),
     "n1a": n1a, "n2a": n2a, "n1f": n1f, "n2f": n2f, "qg": qg, "kg": kg,
-    "sc_a": sc_a.ravel(), "sh_a": sh_a.ravel(), "gt_a": gt_a.ravel(),
-    "sc_f": sc_f.ravel(), "sh_f": sh_f.ravel(), "gt_f": gt_f.ravel(),
     "eps": np.array(EPS, np.float32), "one": np.array(1.0, np.float32),
     "scale": np.array(1.0 / np.sqrt(HD), np.float32),
     "shp_bhsd": np.array([1, S, NHEAD, HD], np.int64),
