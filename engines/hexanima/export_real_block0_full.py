@@ -141,6 +141,20 @@ nodes = []
 def add(op, ins, outs, **kw):
     nodes.append(helper.make_node(op, ins, outs, **kw))
 
+def slice3(src, st, en, out):
+    # QAIRT converter dislikes sharing the same starts/axes initializer across
+    # multiple Slice nodes; emit unique constants for each.
+    inits["st_" + out] = np.array(st, np.int64)
+    inits["en_" + out] = np.array(en, np.int64)
+    inits["ax_" + out] = np.array([0, 1, 2], np.int64)
+    add("Slice", [src, "st_" + out, "en_" + out, "ax_" + out], [out])
+
+def slice4(src, st, en, out):
+    inits["st_" + out] = np.array(st, np.int64)
+    inits["en_" + out] = np.array(en, np.int64)
+    inits["ax_" + out] = np.array([0, 1, 2, 3], np.int64)
+    add("Slice", [src, "st_" + out, "en_" + out, "ax_" + out], [out])
+
 def rms_nodes(name, xin, w, out):
     add("Mul", [xin, xin], [name + "_sq"])
     add("ReduceMean", [name + "_sq"], [name + "_ms"], axes=[-1], keepdims=1)
@@ -158,9 +172,9 @@ def rms_mod_nodes(name, xin, w, sc, sh, out):
 # input norm + QKV
 rms_mod_nodes("a", "x", "n1a", "sc_a", "sh_a", "ha")
 add("MatMul", ["ha", "Wqkv"], ["qkv"])
-add("Slice", ["qkv", "starts0", "ends3840", "axes012"], ["qf"])
-add("Slice", ["qkv", "ends3840", "ends10240", "axes012"], ["kf"])
-add("Slice", ["qkv", "ends10240", "ends11520", "axes012"], ["vf"])
+slice3("qkv", [0,0,0], [1,S,DIM], "qf")
+slice3("qkv", [0,0,DIM], [1,S,2*DIM], "kf")
+slice3("qkv", [0,0,2*DIM], [1,S,3*DIM], "vf")
 add("Reshape", ["qf", "shp_bhsd"], ["q4"])
 add("Reshape", ["kf", "shp_bhsd"], ["k4"])
 add("Reshape", ["vf", "shp_bhsd"], ["v4"])
@@ -168,14 +182,14 @@ add("Reshape", ["vf", "shp_bhsd"], ["v4"])
 rms_nodes("qn", "q4", "qg", "qn4")
 rms_nodes("kn", "k4", "kg", "kn4")
 # RoPE (split-half)
-add("Slice", ["qn4", "starts_c0", "ends_c64", "axes0123"], ["qa"])
-add("Slice", ["qn4", "starts_c64", "ends_c128", "axes0123"], ["qb"])
+slice4("qn4", [0,0,0,0], [1,S,NHEAD,64], "qa")
+slice4("qn4", [0,0,0,64], [1,S,NHEAD,128], "qb")
 add("Mul", ["qa", "cos"], ["qa_c"]); add("Mul", ["qb", "sin"], ["qb_s"])
 add("Mul", ["qa", "sin"], ["qa_s"]); add("Mul", ["qb", "cos"], ["qb_c"])
 add("Sub", ["qa_c", "qb_s"], ["ro_qa"]); add("Add", ["qa_s", "qb_c"], ["ro_qb"])
 add("Concat", ["ro_qa", "ro_qb"], ["qr"], axis=3)
-add("Slice", ["kn4", "starts_c0", "ends_c64", "axes0123"], ["ka"])
-add("Slice", ["kn4", "starts_c64", "ends_c128", "axes0123"], ["kb"])
+slice4("kn4", [0,0,0,0], [1,S,NHEAD,64], "ka")
+slice4("kn4", [0,0,0,64], [1,S,NHEAD,128], "kb")
 add("Mul", ["ka", "cos"], ["ka_c"]); add("Mul", ["kb", "sin"], ["kb_s"])
 add("Mul", ["ka", "sin"], ["ka_s"]); add("Mul", ["kb", "cos"], ["kb_c"])
 add("Sub", ["ka_c", "kb_s"], ["ro_ka"]); add("Add", ["ka_s", "kb_c"], ["ro_kb"])
@@ -198,8 +212,8 @@ add("Mul", ["gt_a", "onorm"], ["agated"])
 add("Add", ["x", "agated"], ["x2"])
 rms_mod_nodes("f", "x2", "n1f", "sc_f", "sh_f", "hf")
 add("MatMul", ["hf", "Wug"], ["ug"])
-add("Slice", ["ug", "starts0", "ends10240", "axes012"], ["u"])
-add("Slice", ["ug", "gstart", "ends20480", "axes012"], ["g"])
+slice3("ug", [0,0,0], [1,S,FFN], "u")
+slice3("ug", [0,0,FFN], [1,S,2*FFN], "g")
 add("Sigmoid", ["u"], ["sig"])
 add("Mul", ["u", "sig"], ["silu"])
 add("Mul", ["silu", "g"], ["mid"])
