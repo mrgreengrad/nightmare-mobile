@@ -33,7 +33,7 @@ index c25883c..bde6d94 100644
    k_rms_prep(LM, LN, gain + 256, sh_a, sc_a);              /* attn_norm1 */
    pool_run(p_ln, &P); TICK();
 diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
-index 4e84d96..f3b0528 100644
+index 4e84d96..160a947 100644
 --- a/zimage/zimagerun/zimagerun.cpp
 +++ b/zimage/zimagerun/zimagerun.cpp
 @@ -41,6 +41,7 @@ extern "C" {
@@ -111,7 +111,7 @@ index 4e84d96..f3b0528 100644
      if (g_prof && ok) {
        double tt[10], sum = 0; for (int i = 0; i < 10; i++) { tt[i] = bt[i] / 1000.0; sum += tt[i]; }
        fprintf(stderr, "ZT pk=%02d tot=%.1fms ln=%.1f qkv=%.1f attn=%.1f o=%.1f ran=%.1f fln=%.1f ug=%.1f dn=%.1f rfn=%.1f | as=%.1f qk=%.1f pv=%.1f sc=%.1f wt=%.1f fl=%.1f\n",
-@@ -786,7 +838,52 @@ int main(int argc, char **argv) {
+@@ -786,10 +838,75 @@ int main(int argc, char **argv) {
    { const char *v; if ((v = getenv("ZIMAGE_LOWRES"))) { g_lowres = atoi(v); if (g_lowres < 1) g_lowres = 1; if (g_lowres > 4) g_lowres = 4; } }
    { const char *v; if ((v = getenv("ZIMAGE_LOWRES_FULL_SIGMA"))) g_lowres_full_sigma = atof(v); }
    { const char *v; if ((v = getenv("ZIMAGE_LOWRES_X0_MIX"))) { g_lowres_x0_mix = atof(v); if (g_lowres_x0_mix < 0) g_lowres_x0_mix = 0; if (g_lowres_x0_mix > 1) g_lowres_x0_mix = 1; } }
@@ -164,3 +164,26 @@ index 4e84d96..f3b0528 100644
    struct remote_rpc_control_unsigned_module ud = {CDSP_DOMAIN_ID, 1};
    remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &ud, sizeof ud);
    if (mega_open(mega_URI CDSP_DOMAIN, &g_h)) { fprintf(stderr, "mega_open failed\n"); return 1; }
++  if (getenv("NM_ZIMAGE_QNN_POST")) {
++    // 029 diag: can QNN init+execute AFTER mega_open (i.e. HMX -> QNN handoff)?
++    const char *qdir = getenv("NM_ZIMAGE_QNN_DIR");
++    std::string rt = qdir ? qdir : "/data/user/0/com.abrah.nightmare/files/qnnruntime";
++    zqnn::Mix m;
++    bool ini = m.init(rt, rt + "/libQnnHtp.so", rt + "/libQnnSystem.so");
++    zqnn::Graph g0;
++    bool dok = false; double dms = 0;
++    if (ini) {
++      dok = m.load(g_qnn_ctxdir + "/qnn_full0_384.bin", g0);
++      if (dok) {
++        std::vector<f32> d((size_t)384 * 3840, 0.01f), o((size_t)384 * 3840, 0.f);
++        std::vector<const f32 *> din = {d.data()}; std::vector<f32 *> dout = {o.data()};
++        dok = m.run(g0, din, dout, &dms);
++      }
++      m.releaseAll(nullptr, nullptr, 0, &g0);
++    }
++    fprintf(stderr, "QPOST ini=%d ok=%d ms=%.2f\n", (int)ini, (int)dok, dms);
++    fflush(stderr);
++  }
+   printf("ready\n");
+   // argv: PACKDIR --serve ROOT
+   std::string packdir = argc > 1 ? argv[1] : "";
