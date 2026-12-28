@@ -19,7 +19,7 @@ on:
         description: "l0 = single MatMul, l1a = multi-MatMul+AdaLN chain, l1b = isolated rope/qkv_split/attn, real0 = real-weight block0"
         default: "l0"
         type: choice
-        options: [l0, l1a, l1b, real0, real0split, share, full0]
+        options: [l0, l1a, l1b, real0, real0split, share, full0, gray0]
 
 permissions:
   contents: read
@@ -215,6 +215,38 @@ jobs:
             echo "::endgroup::"
           fi
 
+          if [ "$LEVEL" = "gray0" ]; then
+            DLCS=""
+            GNAME_ARR=()
+            for B in 0 1; do
+              for S in 384 1152 4224; do
+                N="b$(printf '%02d' $B)_$S"
+                echo "::group::$N export + quantize"
+                python -I "$GITHUB_WORKSPACE/engines/hexanima/export_real_block0_full.py" "$S" "$PWD" "$GITHUB_WORKSPACE/engines/hexanima" 1 "$B"
+                qairt-converter --onnx_no_simplification --input_network "$N.onnx" --output_path "$N.dlc" --preserve_io_datatype x mod cos sin y
+                qairt-quantizer --input_dlc "$N.dlc" --output_dlc "${N}_int.dlc" --input_list "calib_$N.txt" \
+                  --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 32 --preserve_io_datatype
+                cp "${N}_int.dlc" "$N.dlc"
+                echo "::endgroup::"
+                DLCS="${DLCS:+$DLCS,}$N.dlc"
+                GNAME_ARR+=("\"$N\"")
+              done
+            done
+            echo "::group::qnn_g0 shared-weight 6-graph context"
+            GNAMES="$(IFS=,; echo "${GNAME_ARR[*]}")"
+            printf '{"graphs":[{"vtcm_mb":4,"graph_names":[%s],"O":3.0}],"devices":[{"dsp_arch":"v69","soc_model":0,"cores":[{"perf_profile":"burst","rpc_control_latency":100}]}],"context":{"weight_sharing_enabled":true}}\n' "$GNAMES" > htp_config_g0.json
+            printf '{"backend_extensions":{"shared_library_path":"libQnnHtpNetRunExtensions.so","config_file_path":"%s/htp_config_g0.json"}}\n' "$PWD" > htp_backend_g0.json
+            qnn-context-binary-generator --dlc_path "$DLCS" --model "$LIB/libQnnModelDlc.so" \
+              --backend "$LIB/libQnnHtp.so" --output_dir out --binary_file qnn_g0 \
+              --config_file htp_backend_g0.json --log_level info 2>&1 | tee qnn_g0.finalize.log || true
+            if [ -f out/qnn_g0.bin ]; then
+              cp out/qnn_g0.bin qnn_g0.bin
+              qnn-context-binary-utility --context_binary qnn_g0.bin --json_file qnn_g0.info.json >/dev/null
+              python -c "import json; j=json.load(open('qnn_g0.info.json')); print('G0_GRAPHS',len(j['info']['graphs'])); [print(' ',g['info']['graphName'],g['info']['graphBlobInfoV2']['constSize']) for g in j['info']['graphs']]"
+            fi
+            echo "::endgroup::"
+          fi
+
       - uses: actions/upload-artifact@v4
         with:
           name: hexanima-qnn-probe-logs
@@ -226,6 +258,8 @@ jobs:
             ${{ runner.temp }}/ctx/share_multi.*
             ${{ runner.temp }}/ctx/full0_*.info.json
             ${{ runner.temp }}/ctx/full0_*.finalize.log
+            ${{ runner.temp }}/ctx/qnn_g0.info.json
+            ${{ runner.temp }}/ctx/qnn_g0.finalize.log
             ${{ runner.temp }}/ctx/golden_*.bin
             ${{ runner.temp }}/ctx/input_*.bin
       - uses: actions/upload-artifact@v4
@@ -249,10 +283,14 @@ jobs:
             ${{ runner.temp }}/ctx/golden_full0_1152.bin
             ${{ runner.temp }}/ctx/input_full0_1152.bin
       - uses: actions/upload-artifact@v4
-        if: env.LEVEL == 'real0split'
+        if: env.LEVEL == 'gray0'
+        with:
+          name: hexanima-qnn-probe-g0
+          path: ${{ runner.temp }}/ctx/qnn_g0.bin
+      - uses: actions/upload-artifact@v4
+        if: env.LEVEL == 'real0split' || env.LEVEL == 'full0'
         with:
           name: hexanima-qnn-probe-ctx4224
-          if: env.LEVEL == 'real0split' || env.LEVEL == 'full0'
           path: |
             ${{ runner.temp }}/ctx/qnn_*_4224.bin
             ${{ runner.temp }}/ctx/full0_4224.bin
