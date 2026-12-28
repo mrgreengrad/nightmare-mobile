@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Full QNN DiT block0 (incl. RoPE + Attention), real layer0 weights.
+
+Unlike 026's hybrid split (which interleaved QNN with the HMX mega skel and hit
+v69's QNN/HMX mutual exclusion), this graph runs the ENTIRE Z-Image block on
+QNN HTP W8A8: norm+AdaLN -> QKV -> QK-norm -> RoPE -> Attn -> O -> FFN -> residual.
+cos/sin/mod/gain are baked as constants for the fixed-shape probe; in the final
+runner they become graph inputs.
+"""
+import json, os, sys, urllib.request
+import numpy as np
+import onnx
+from onnx import helper, TensorProto, numpy_helper
+
+S = int(sys.argv[1])
+OUT = sys.argv[2]
+DATA = sys.argv[3]
+os.makedirs(OUT, exist_ok=True)
+URL = ("https://huggingface.co/martin-rizzo/Z-Image-Turbo-INT8-ConvRot-ComfyUI/"
+       "resolve/main/z_image_turbo_int8_convrot_bf16emixed.safetensors")
+DIM, FFN, GROUP, EPS = 3840, 10240, 256, 1e-5
+NHEAD, HD = 30, 128
+H4 = np.array([[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]], np.float32) / 2.0
+R = np.array([[1.0]], np.float32)
+for _ in range(4):
+    R = np.kron(R, H4)
+
+def range_get(start, end):
+    req = urllib.request.Request(URL, headers={"Range": f"bytes={start}-{end}"})
+    with urllib.request.urlopen(req, timeout=180) as r:
+        b = r.read()
+    if len(b) != end - start + 1:
+        raise IOError(f"short range {start}-{end}: got {len(b)}")
+    return b
+
+hlen = int.from_bytes(range_get(0, 7), "little")
+hdr = json.loads(range_get(8, 8 + hlen - 1))
+BASE = 8 + hlen
+
+def st(name):
+    m = hdr[name]
+    a, b = m["data_offsets"]
+    raw = range_get(BASE + a, BASE + b - 1)
+    dt = {"I8": np.int8, "F32": np.float32, "BF16": np.uint16}[m["dtype"]]
+    x = np.frombuffer(raw, dtype=dt).reshape(m["shape"])
+    if m["dtype"] == "BF16":
+        x = (x.astype(np.uint32) << 16).view(np.float32)
+    return x.astype(np.float32)
+
+def unrotate(q, s):
+    W = q * s.reshape(-1, 1)
+    out = np.empty_like(W)
+    for off in range(0, W.shape[1], GROUP):
+        out[:, off:off + GROUP] = W[:, off:off + GROUP] @ R
+    return out
+
+P = "layers.0."
+Wqkv = unrotate(st(P + "attention.qkv.weight"), st(P + "attention.qkv.weight_scale").reshape(-1))
+Wo = unrotate(st(P + "attention.out.weight"), st(P + "attention.out.weight_scale").reshape(-1))
+W1 = unrotate(st(P + "feed_forward.w1.weight"), st(P + "feed_forward.w1.weight_scale").reshape(-1))
+W3 = unrotate(st(P + "feed_forward.w3.weight"), st(P + "feed_forward.w3.weight_scale").reshape(-1))
+W2 = unrotate(st(P + "feed_forward.w2.weight"), st(P + "feed_forward.w2.weight_scale").reshape(-1))
+n1a = st(P + "attention_norm1.weight").reshape(-1)
+n2a = st(P + "attention_norm2.weight").reshape(-1)
+n1f = st(P + "ffn_norm1.weight").reshape(-1)
+n2f = st(P + "ffn_norm2.weight").reshape(-1)
+gain = np.fromfile(os.path.join(DATA, "probe_data_gain_00.bin"), dtype=np.float32)
+qg, kg = gain[0:128], gain[128:256]
+assert np.allclose(gain[256:256 + DIM], n1a) or n1a.size == 1, "gain/n1a mismatch"
+
+nb = W1.shape[0] // 32
+Wug = np.stack([W1.reshape(nb, 32, -1), W3.reshape(nb, 32, -1)], 1).reshape(2 * nb * 32, -1)
+x0 = np.fromfile(os.path.join(DATA, f"probe_data_x_{S}.bin"), dtype=np.float32).reshape(1, S, DIM)
+mod = np.fromfile(os.path.join(DATA, f"probe_data_mod_{S}.bin"), dtype=np.float32).reshape(6, DIM)
+cos = np.fromfile(os.path.join(DATA, f"probe_data_cos_{S}.bin"), dtype=np.float32).reshape(S, 64)
+sin = np.fromfile(os.path.join(DATA, f"probe_data_sin_{S}.bin"), dtype=np.float32).reshape(S, 64)
+sh_a, sc_a, gt_a, sh_f, sc_f, gt_f = [m[None, None, :] for m in mod]
+
+# ---- CPU golden (exact same graph) ----
+def rms(x, w):
+    return (x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + EPS)) * w
+
+def golden(x):
+    h = rms(x, n1a) * (1.0 + sc_a) + sh_a
+    qkv = h @ Wqkv.T
+    q = qkv[:, :, :DIM].reshape(1, S, NHEAD, HD)
+    k = qkv[:, :, DIM:2 * DIM].reshape(1, S, NHEAD, HD)
+    v = qkv[:, :, 2 * DIM:].reshape(1, S, NHEAD, HD)
+    q = q / np.sqrt(np.mean(q * q, axis=-1, keepdims=True) + EPS) * qg.reshape(1, 1, 1, HD)
+    k = k / np.sqrt(np.mean(k * k, axis=-1, keepdims=True) + EPS) * kg.reshape(1, 1, 1, HD)
+    c = cos[:, None, :]; s = sin[:, None, :]
+    q = np.concatenate([q[:, :, :, :64] * c - q[:, :, :, 64:] * s,
+                        q[:, :, :, :64] * s + q[:, :, :, 64:] * c], axis=-1)
+    k = np.concatenate([k[:, :, :, :64] * c - k[:, :, :, 64:] * s,
+                        k[:, :, :, :64] * s + k[:, :, :, 64:] * c], axis=-1)
+    qt = q.transpose(0, 2, 1, 3); kt = k.transpose(0, 2, 3, 1); vt = v.transpose(0, 2, 1, 3)
+    sc = (qt @ kt) / np.sqrt(HD)
+    sc = sc - sc.max(axis=-1, keepdims=True)
+    p = np.exp(sc); p = p / p.sum(axis=-1, keepdims=True)
+    attn = (p @ vt).transpose(0, 2, 1, 3).reshape(1, S, DIM)
+    o = attn @ Wo.T
+    x2 = x + gt_a * rms(o, n2a)
+    h2 = rms(x2, n1f) * (1.0 + sc_f) + sh_f
+    ug = h2 @ Wug.T
+    u, g = ug[:, :, :FFN], ug[:, :, FFN:]
+    mid = (u / (1.0 + np.exp(-np.clip(u, -80.0, 80.0)))) * g
+    dn = mid @ W2.T
+    return x2 + gt_f * rms(dn, n2f)
+
+gld = golden(x0).astype(np.float32)
+gld.tofile(os.path.join(OUT, f"golden_full0_{S}.bin"))
+x0.tofile(os.path.join(OUT, f"input_full0_{S}.bin"))
+print(f"golden_full0_{S}: std={gld.std():.4f} max={np.abs(gld).max():.2f}", flush=True)
+
+# ---- ONNX graph ----
+inits = {
+    "Wqkv": np.ascontiguousarray(Wqkv.T), "Wo": np.ascontiguousarray(Wo.T),
+    "Wug": np.ascontiguousarray(Wug.T), "Wdn": np.ascontiguousarray(W2.T),
+    "n1a": n1a, "n2a": n2a, "n1f": n1f, "n2f": n2f, "qg": qg, "kg": kg,
+    "cos": np.broadcast_to(cos[:, None, :], (S, NHEAD, 64)).copy(),
+    "sin": np.broadcast_to(sin[:, None, :], (S, NHEAD, 64)).copy(),
+    "sc_a": sc_a.ravel(), "sh_a": sh_a.ravel(), "gt_a": gt_a.ravel(),
+    "sc_f": sc_f.ravel(), "sh_f": sh_f.ravel(), "gt_f": gt_f.ravel(),
+    "eps": np.array(EPS, np.float32), "one": np.array(1.0, np.float32),
+    "scale": np.array(1.0 / np.sqrt(HD), np.float32),
+    "shp_bhsd": np.array([1, S, NHEAD, HD], np.int64),
+    "shp_bhdn": np.array([1, NHEAD, S, HD], np.int64),
+    "shp_bsd": np.array([1, S, DIM], np.int64),
+    "starts0": np.array([0, 0, 0], np.int64), "axes012": np.array([0, 1, 2], np.int64),
+    "ends3840": np.array([1, S, DIM], np.int64),
+    "ends11520": np.array([1, S, 3 * DIM], np.int64),
+    "ends10240": np.array([1, S, FFN], np.int64),
+    "ends20480": np.array([1, S, 2 * FFN], np.int64),
+    "gstart": np.array([0, 0, FFN], np.int64),
+    "starts_c0": np.array([0, 0, 0, 0], np.int64), "axes0123": np.array([0, 1, 2, 3], np.int64),
+    "ends_c64": np.array([1, S, NHEAD, 64], np.int64),
+    "starts_c64": np.array([0, 0, 0, 64], np.int64),
+    "ends_c128": np.array([1, S, NHEAD, 128], np.int64),
+}
+nodes = []
+def add(op, ins, outs, **kw):
+    nodes.append(helper.make_node(op, ins, outs, **kw))
+
+def rms_nodes(name, xin, w, out):
+    add("Mul", [xin, xin], [name + "_sq"])
+    add("ReduceMean", [name + "_sq"], [name + "_ms"], axes=[-1], keepdims=1)
+    add("Add", [name + "_ms", "eps"], [name + "_mse"])
+    add("Sqrt", [name + "_mse"], [name + "_rms"])
+    add("Div", [xin, name + "_rms"], [name + "_nr"])
+    add("Mul", [name + "_nr", w], [out])
+
+def rms_mod_nodes(name, xin, w, sc, sh, out):
+    return rms_nodes(name, xin, w, name + "_n") + [
+        helper.make_node("Add", ["one", sc], [name + "_1psc"]),
+        helper.make_node("Mul", [name + "_n", name + "_1psc"], [name + "_m"]),
+        helper.make_node("Add", [name + "_m", sh], [out])]
+
+# input norm + QKV
+rms_mod_nodes("a", "x", "n1a", "sc_a", "sh_a", "ha")
+add("MatMul", ["ha", "Wqkv"], ["qkv"])
+add("Slice", ["qkv", "starts0", "ends3840", "axes012"], ["qf"])
+add("Slice", ["qkv", "ends3840", "ends10240", "axes012"], ["kf"])
+add("Slice", ["qkv", "ends10240", "ends11520", "axes012"], ["vf"])
+add("Reshape", ["qf", "shp_bhsd"], ["q4"])
+add("Reshape", ["kf", "shp_bhsd"], ["k4"])
+add("Reshape", ["vf", "shp_bhsd"], ["v4"])
+# per-head QK norm
+rms_nodes("qn", "q4", "qg", "qn4")
+rms_nodes("kn", "k4", "kg", "kn4")
+# RoPE (split-half)
+add("Slice", ["qn4", "starts_c0", "ends_c64", "axes0123"], ["qa"])
+add("Slice", ["qn4", "starts_c64", "ends_c128", "axes0123"], ["qb"])
+add("Mul", ["qa", "cos"], ["qa_c"]); add("Mul", ["qb", "sin"], ["qb_s"])
+add("Mul", ["qa", "sin"], ["qa_s"]); add("Mul", ["qb", "cos"], ["qb_c"])
+add("Sub", ["qa_c", "qb_s"], ["ro_qa"]); add("Add", ["qa_s", "qb_c"], ["ro_qb"])
+add("Concat", ["ro_qa", "ro_qb"], ["qr"], axis=3)
+add("Slice", ["kn4", "starts_c0", "ends_c64", "axes0123"], ["ka"])
+add("Slice", ["kn4", "starts_c64", "ends_c128", "axes0123"], ["kb"])
+add("Mul", ["ka", "cos"], ["ka_c"]); add("Mul", ["kb", "sin"], ["kb_s"])
+add("Mul", ["ka", "sin"], ["ka_s"]); add("Mul", ["kb", "cos"], ["kb_c"])
+add("Sub", ["ka_c", "kb_s"], ["ro_ka"]); add("Add", ["ka_s", "kb_c"], ["ro_kb"])
+add("Concat", ["ro_ka", "ro_kb"], ["kr"], axis=3)
+# Attention [1,30,S,128]
+add("Transpose", ["qr"], ["qh"], perm=[0, 2, 1, 3])
+add("Transpose", ["kr"], ["kh"], perm=[0, 2, 1, 3])
+add("Transpose", ["v4"], ["vh"], perm=[0, 2, 1, 3])
+add("Transpose", ["kh"], ["kht"], perm=[0, 1, 3, 2])
+add("MatMul", ["qh", "kht"], ["scores"])
+add("Mul", ["scores", "scale"], ["scores_s"])
+add("Softmax", ["scores_s"], ["probs"], axis=-1)
+add("MatMul", ["probs", "vh"], ["attnh"])
+add("Transpose", ["attnh"], ["attns"], perm=[0, 2, 1, 3])
+add("Reshape", ["attns", "shp_bsd"], ["attn_in"])
+# O + residual + FFN
+add("MatMul", ["attn_in", "Wo"], ["o"])
+rms_nodes("on", "o", "n2a", "onorm")
+add("Mul", ["gt_a", "onorm"], ["agated"])
+add("Add", ["x", "agated"], ["x2"])
+rms_mod_nodes("f", "x2", "n1f", "sc_f", "sh_f", "hf")
+add("MatMul", ["hf", "Wug"], ["ug"])
+add("Slice", ["ug", "starts0", "ends10240", "axes012"], ["u"])
+add("Slice", ["ug", "gstart", "ends20480", "axes012"], ["g"])
+add("Sigmoid", ["u"], ["sig"])
+add("Mul", ["u", "sig"], ["silu"])
+add("Mul", ["silu", "g"], ["mid"])
+add("MatMul", ["mid", "Wdn"], ["dn"])
+rms_nodes("dnrm", "dn", "n2f", "dnnorm")
+add("Mul", ["gt_f", "dnnorm"], ["fgated"])
+add("Add", ["x2", "fgated"], ["y"])
+
+g = helper.make_graph(
+    nodes, f"full0_{S}",
+    [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, S, DIM])],
+    [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, S, DIM])],
+    [numpy_helper.from_array(v, k) for k, v in inits.items()])
+m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 13)], ir_version=8)
+m.producer_name = "qnn-probe-real-block0-full"
+onnx.checker.check_model(m)
+name = f"full0_{S}"
+onnx.save(m, os.path.join(OUT, name + ".onnx"))
+with open(os.path.join(OUT, f"calib_{name}.txt"), "w") as f:
+    for i in range(4):
+        a = x0[:, (i * S) // 4:((i + 1) * S) // 4, :]
+        if a.shape[1] < 8: a = x0
+        p = os.path.join(OUT, f"calib_{name}_{i}.raw")
+        np.ascontiguousarray(a).tofile(p)
+        f.write(p + "\n")
+print(f"{name}: nodes={len(nodes)}", flush=True)
