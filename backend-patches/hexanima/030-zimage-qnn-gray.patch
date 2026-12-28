@@ -41,7 +41,7 @@ index 4e84d96..0ce4540 100644
 +static std::string g_qnn_gray_ctx;
 +static std::unordered_set<int> g_qnn_blocks;
 +static zqnn::Mix g_qnn;
-+static zqnn::GraphMap g_qnn_graphs;
++static zqnn::QnnGraphMap g_qnn_graphs;
 +static bool g_qnn_gray_active() { return g_qnn_gray && g_qnn.ready && !g_qnn_graphs.empty(); }
 +static void qnn_gray_release() {
 +  if (g_qnn.ready) {
