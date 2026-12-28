@@ -29,7 +29,7 @@ index 4e84d96..0ce4540 100644
  
  typedef float f32;
  static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-@@ -171,6 +174,35 @@ static int g_dump_step_n = 0;   // ZIMAGE_DUMP_STEP: which step to dump (default
+@@ -171,6 +174,36 @@ static int g_dump_step_n = 0;   // ZIMAGE_DUMP_STEP: which step to dump (default
  static bool g_log_steps = false;  // ZIMAGE_LOG_BLOCKS: per-block x_rms
  static int g_nw = 3;              // ZIMAGE_NW: HMX pool workers (1..5, default 3)
  static bool g_prof = false;       // ZIMAGE_PROF: per-block / per-stage timings
@@ -66,7 +66,7 @@ index 4e84d96..0ce4540 100644
  static bool g_hprof = false;      // 021: ZIMAGE_HPROF, host-side timing breakdown (opt-in)
  struct HProf { double mod = 0, blob_sync = 0, blob_sync2 = 0, map = 0, invoke = 0, inv = 0, load = 0, wsync = 0, wait = 0, r2x = 0, x2r = 0; int blocks = 0; };
  static HProf g_hp;                // each field written by one thread only (loader vs main)
-@@ -462,15 +494,61 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
+@@ -462,15 +494,57 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
      if (!mods_ready.load()) mod_th.join();   // at most once, main thread only
      memcpy(mod, mods.data() + (size_t)bi * 6 * DIM, 6 * DIM * sizeof(f32));
      if (g_hprof) g_hp.mod += now() - tm0;
