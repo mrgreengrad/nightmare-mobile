@@ -116,6 +116,7 @@ struct Graph {
   Qnn_ContextHandle_t ctx = nullptr;
   Qnn_GraphHandle_t graph = nullptr;
   std::vector<Qnn_Tensor_t> in, out;
+  std::vector<std::vector<uint32_t>> dims;  // backing storage for reconstructed dynamic IO dims
   std::vector<std::vector<uint8_t>> ibuf, obuf;
   bool ready = false;
 };
@@ -283,6 +284,24 @@ class Mix {
       Graph g; g.ctx = ctx;
       if (qi.graphRetrieve(ctx, gname, &g.graph) != QNN_SUCCESS) { fprintf(stderr, "QNNMIX graphRetrieve %s failed\n", gname); continue; }
       g.in.assign(gin, gin + nin); g.out.assign(gout, gout + nout);
+      // QAIRT 2.50 context binary graphInfo reports only the primary input (x),
+      // though gray1 dynamic graphs have 4 inputs: x[1,S,3840] mod[23040]
+      // cos[1,S,30,64] sin[1,S,30,64]. Reconstruct the missing 3 tensor descriptors.
+      if (nin == 1 && gname[0] == 'b' && g.in[0].version == QNN_TENSOR_VERSION_1) {
+        uint32_t S = g.in[0].v1.rank >= 2 ? g.in[0].v1.dimensions[1] : 1152;
+        g.dims = {{1, S, 3840}, {23040}, {1, S, 30, 64}, {1, S, 30, 64}};
+        const char *names[4] = {"x", "mod", "cos", "sin"};
+        Qnn_Tensor_t base = g.in[0];
+        g.in.clear();
+        for (int k = 0; k < 4; k++) {
+          Qnn_Tensor_t t = base;
+          t.v1.name = names[k];
+          t.v1.dimensions = g.dims[k].data();
+          t.v1.rank = (uint32_t)g.dims[k].size();
+          g.in.push_back(t);
+        }
+        nin = 4;
+      }
       g.ibuf.resize(nin); g.obuf.resize(nout);
       for (uint32_t i = 0; i < nin; i++) {
         g.ibuf[i].resize(elems(g.in[i]) * (dtype(g.in[i]) == QNN_DATATYPE_FLOAT_16 ? 2 : 4));
