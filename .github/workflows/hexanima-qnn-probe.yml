@@ -19,7 +19,7 @@ on:
         description: "l0 = single MatMul, l1a = multi-MatMul+AdaLN chain, l1b = isolated rope/qkv_split/attn, real0 = real-weight block0"
         default: "l0"
         type: choice
-        options: [l0, l1a, l1b, real0, real0split, share]
+        options: [l0, l1a, l1b, real0, real0split, share, full0]
 
 permissions:
   contents: read
@@ -192,6 +192,29 @@ jobs:
             echo "::endgroup::"
           fi
 
+          if [ "$LEVEL" = "full0" ]; then
+            for S in 384 1152 4224; do
+              N="full0_$S"
+              echo "::group::$N export + quantize + v69 context"
+              python -I "$GITHUB_WORKSPACE/engines/hexanima/export_real_block0_full.py" "$S" "$PWD" "$GITHUB_WORKSPACE/engines/hexanima"
+              build_one "$N" "calib_$N.txt" "x y"
+              echo "::endgroup::"
+            done
+            echo "::group::full0_multi shared-weight 3-shape context"
+            printf '{"graphs":[{"vtcm_mb":4,"graph_names":["full0_384","full0_1152","full0_4224"],"O":3.0}],"devices":[{"dsp_arch":"v69","soc_model":0,"cores":[{"perf_profile":"burst","rpc_control_latency":100}]}],"context":{"weight_sharing_enabled":true}}\n' > htp_config_full0_multi.json
+            printf '{"backend_extensions":{"shared_library_path":"libQnnHtpNetRunExtensions.so","config_file_path":"%s/htp_config_full0_multi.json"}}\n' "$PWD" > htp_backend_full0_multi.json
+            qnn-context-binary-generator \
+              --dlc_path "full0_384.dlc,full0_1152.dlc,full0_4224.dlc" \
+              --model "$LIB/libQnnModelDlc.so" --backend "$LIB/libQnnHtp.so" \
+              --output_dir out --binary_file full0_multi --config_file htp_backend_full0_multi.json --log_level info 2>&1 | tee full0_multi.finalize.log || true
+            if [ -f out/full0_multi.bin ]; then
+              cp out/full0_multi.bin full0_multi.bin
+              qnn-context-binary-utility --context_binary full0_multi.bin --json_file full0_multi.info.json >/dev/null
+              python -c "import json; j=json.load(open('full0_multi.info.json')); print('FULL0_MULTI graphs',len(j['info']['graphs'])); [print(' ',g['info']['graphName'],g['info']['graphBlobInfoV2']['constSize']) for g in j['info']['graphs']]"
+            fi
+            echo "::endgroup::"
+          fi
+
       - uses: actions/upload-artifact@v4
         with:
           name: hexanima-qnn-probe-logs
@@ -201,6 +224,8 @@ jobs:
             ${{ runner.temp }}/ctx/qnn_*.info.json
             ${{ runner.temp }}/ctx/qnn_*.finalize.log
             ${{ runner.temp }}/ctx/share_multi.*
+            ${{ runner.temp }}/ctx/full0_*.info.json
+            ${{ runner.temp }}/ctx/full0_*.finalize.log
             ${{ runner.temp }}/ctx/golden_*.bin
             ${{ runner.temp }}/ctx/input_*.bin
       - uses: actions/upload-artifact@v4
@@ -210,6 +235,9 @@ jobs:
             ${{ runner.temp }}/ctx/probe_*_384.bin
             ${{ runner.temp }}/ctx/qnn_*_384.bin
             ${{ runner.temp }}/ctx/share_multi.bin
+            ${{ runner.temp }}/ctx/full0_384.bin
+            ${{ runner.temp }}/ctx/golden_full0_384.bin
+            ${{ runner.temp }}/ctx/input_full0_384.bin
       - uses: actions/upload-artifact@v4
         with:
           name: hexanima-qnn-probe-ctx1152
@@ -217,11 +245,18 @@ jobs:
             ${{ runner.temp }}/ctx/probe_*_1152.bin
             ${{ runner.temp }}/ctx/qnn_*_1152.bin
             ${{ runner.temp }}/ctx/qnn_*_v2.bin
+            ${{ runner.temp }}/ctx/full0_1152.bin
+            ${{ runner.temp }}/ctx/golden_full0_1152.bin
+            ${{ runner.temp }}/ctx/input_full0_1152.bin
       - uses: actions/upload-artifact@v4
         if: env.LEVEL == 'real0split'
         with:
           name: hexanima-qnn-probe-ctx4224
-          path: ${{ runner.temp }}/ctx/qnn_*_4224.bin
+          if: env.LEVEL == 'real0split' || env.LEVEL == 'full0'
+          path: |
+            ${{ runner.temp }}/ctx/qnn_*_4224.bin
+            ${{ runner.temp }}/ctx/full0_4224.bin
+            ${{ runner.temp }}/ctx/full0_multi.bin
 
   runner:
     runs-on: ubuntu-latest
