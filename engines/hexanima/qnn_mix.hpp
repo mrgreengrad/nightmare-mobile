@@ -282,15 +282,6 @@ class Mix {
       else { auto &v = gi[k].graphInfoV3; gname = v.graphName; nin = v.numGraphInputs; gin = v.graphInputs; nout = v.numGraphOutputs; gout = v.graphOutputs; }
       Graph g; g.ctx = ctx;
       if (qi.graphRetrieve(ctx, gname, &g.graph) != QNN_SUCCESS) { fprintf(stderr, "QNNMIX graphRetrieve %s failed\n", gname); continue; }
-      // QAIRT 2.50 context binary graphInfo can under-report graphInputs (1 instead of 4
-      // for dynamic mod/cos/sin); query the retrieved graph for its real IO list.
-      Qnn_GraphInfo_t ginfo{};
-      ginfo.version = QNN_GRAPH_INFO_VERSION_1;
-      if (qi.graphGetInfo && qi.graphGetInfo(g.graph, &ginfo) == QNN_SUCCESS &&
-          ginfo.v1.numInputs > 0 && ginfo.v1.inputs && ginfo.v1.numOutputs > 0 && ginfo.v1.outputs) {
-        nin = ginfo.v1.numInputs; gin = ginfo.v1.inputs;
-        nout = ginfo.v1.numOutputs; gout = ginfo.v1.outputs;
-      }
       g.in.assign(gin, gin + nin); g.out.assign(gout, gout + nout);
       g.ibuf.resize(nin); g.obuf.resize(nout);
       for (uint32_t i = 0; i < nin; i++) {
