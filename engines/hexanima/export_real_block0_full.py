@@ -274,7 +274,8 @@ with open(os.path.join(OUT, f"calib_{name}.txt"), "w") as f:
             np.ascontiguousarray(mod.reshape(6 * DIM)).tofile(pm)
             np.ascontiguousarray(np.broadcast_to(cos[:s, None, :], (s, NHEAD, 64))).tofile(pc)
             np.ascontiguousarray(np.broadcast_to(sin[:s, None, :], (s, NHEAD, 64))).tofile(ps)
-            f.write(" ".join([p, pm, pc, ps]) + "\n")
+            # Use explicit name:=path form: QAIRT may reorder DLC inputs (mod became input 0).
+            f.write(" ".join(["x:=" + p, "mod:=" + pm, "cos:=" + pc, "sin:=" + ps]) + "\n")
         else:
             f.write(p + "\n")
 print(f"{name}: nodes={len(nodes)}", flush=True)
