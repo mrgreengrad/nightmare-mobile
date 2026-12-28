@@ -265,4 +265,14 @@ with open(os.path.join(OUT, f"calib_{name}.txt"), "w") as f:
         p = os.path.join(OUT, f"calib_{name}_{i}.raw")
         np.ascontiguousarray(a).tofile(p)
         f.write(p + "\n")
+        if DYNAMIC:
+            # qairt-quantizer needs one calibration file per graph input, in order: x mod cos sin
+            s = a.shape[1]
+            pm = os.path.join(OUT, f"calib_{name}_{i}_mod.raw")
+            pc = os.path.join(OUT, f"calib_{name}_{i}_cos.raw")
+            ps = os.path.join(OUT, f"calib_{name}_{i}_sin.raw")
+            np.ascontiguousarray(mod.reshape(6 * DIM)).tofile(pm)
+            np.ascontiguousarray(np.broadcast_to(cos[:s, None, :], (s, NHEAD, 64))).tofile(pc)
+            np.ascontiguousarray(np.broadcast_to(sin[:s, None, :], (s, NHEAD, 64))).tofile(ps)
+            f.write(pm + "\n" + pc + "\n" + ps + "\n")
 print(f"{name}: nodes={len(nodes)}", flush=True)
