@@ -70,7 +70,11 @@ assert np.allclose(gain[256:256 + DIM], n1a) or n1a.size == 1, "gain/n1a mismatc
 
 nb = W1.shape[0] // 32
 Wug = np.stack([W1.reshape(nb, 32, -1), W3.reshape(nb, 32, -1)], 1).reshape(2 * nb * 32, -1)
-x0 = np.fromfile(os.path.join(DATA, f"probe_data_x_{S}.bin"), dtype=np.float32).reshape(1, S, DIM)
+xp = os.path.join(DATA, f"probe_data_x_{S}.bin")
+if not os.path.isfile(xp) and S == 4224:
+    x1152 = np.fromfile(os.path.join(DATA, "probe_data_x_1152.bin"), dtype=np.float32).reshape(1152, DIM)
+    np.concatenate([x1152, x1152, x1152, x1152], 0)[:S].tofile(xp)
+x0 = np.fromfile(xp, dtype=np.float32).reshape(1, S, DIM)
 mod = np.fromfile(os.path.join(DATA, f"probe_data_mod_{S}.bin"), dtype=np.float32).reshape(6, DIM)
 cos = np.fromfile(os.path.join(DATA, f"probe_data_cos_{S}.bin"), dtype=np.float32).reshape(S, 64)
 sin = np.fromfile(os.path.join(DATA, f"probe_data_sin_{S}.bin"), dtype=np.float32).reshape(S, 64)
