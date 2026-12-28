@@ -19,6 +19,7 @@
 #include <cstring>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "HTP/QnnHtpDevice.h"
@@ -27,6 +28,8 @@
 #include "System/QnnSystemInterface.h"
 
 namespace zqnn {
+
+typedef std::unordered_map<std::string, Graph> GraphMap;
 
 static QNN_INTERFACE_VER_TYPE qi;
 static QNN_SYSTEM_INTERFACE_VER_TYPE qsi;
@@ -247,6 +250,68 @@ class Mix {
     for (size_t i = 0; i < outs.size(); i++)
       memcpy(outs[i], g.obuf[i].data(), g.obuf[i].size());
     return true;
+  }
+
+  // Load ONE context binary containing multiple graphs (shared weights across
+  // shape buckets / blocks), retrieving every graph by name.
+  bool loadGroup(const std::string &path, GraphMap &gm) {
+    if (!ready) return false;
+    auto bin = readFile(path);
+    if (bin.empty()) { fprintf(stderr, "QNNMIX cannot read %s\n", path.c_str()); return false; }
+    QnnSystemContext_Handle_t sh = nullptr;
+    if (qsi.systemContextCreate(&sh) != QNN_SUCCESS) return false;
+    const QnnSystemContext_BinaryInfo_t *bi = nullptr; Qnn_ContextBinarySize_t bis = 0;
+    if (qsi.systemContextGetBinaryInfo(sh, bin.data(), bin.size(), &bi, &bis) != QNN_SUCCESS) return false;
+    uint32_t ng = 0;
+    const QnnSystemContext_GraphInfo_t *gi = nullptr;
+    if (bi->version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_1) { ng = bi->contextBinaryInfoV1.numGraphs; gi = bi->contextBinaryInfoV1.graphs; }
+    else if (bi->version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_2) { ng = bi->contextBinaryInfoV2.numGraphs; gi = bi->contextBinaryInfoV2.graphs; }
+    else { ng = bi->contextBinaryInfoV3.numGraphs; gi = bi->contextBinaryInfoV3.graphs; }
+    if (!gi || !ng) { fprintf(stderr, "QNNMIX no graphs in %s\n", path.c_str()); return false; }
+    Qnn_ContextHandle_t ctx = nullptr;
+    if (qi.contextCreateFromBinary(backend, device, nullptr, bin.data(), bin.size(), &ctx, nullptr) != QNN_SUCCESS) return false;
+    int ok = 0;
+    for (uint32_t k = 0; k < ng; k++) {
+      const char *gname; uint32_t nin, nout; Qnn_Tensor_t *gin, *gout;
+      if (gi[k].version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1) { auto &v = gi[k].graphInfoV1; gname = v.graphName; nin = v.numGraphInputs; gin = v.graphInputs; nout = v.numGraphOutputs; gout = v.graphOutputs; }
+      else if (gi[k].version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_2) { auto &v = gi[k].graphInfoV2; gname = v.graphName; nin = v.numGraphInputs; gin = v.graphInputs; nout = v.numGraphOutputs; gout = v.graphOutputs; }
+      else { auto &v = gi[k].graphInfoV3; gname = v.graphName; nin = v.numGraphInputs; gin = v.graphInputs; nout = v.numGraphOutputs; gout = v.graphOutputs; }
+      Graph g; g.ctx = ctx;
+      if (qi.graphRetrieve(ctx, gname, &g.graph) != QNN_SUCCESS) { fprintf(stderr, "QNNMIX graphRetrieve %s failed\n", gname); continue; }
+      g.in.assign(gin, gin + nin); g.out.assign(gout, gout + nout);
+      g.ibuf.resize(nin); g.obuf.resize(nout);
+      for (uint32_t i = 0; i < nin; i++) {
+        g.ibuf[i].resize(elems(g.in[i]) * (dtype(g.in[i]) == QNN_DATATYPE_FLOAT_16 ? 2 : 4));
+        setBuf(g.in[i], g.ibuf[i].data(), g.ibuf[i].size());
+      }
+      for (uint32_t i = 0; i < nout; i++) {
+        g.obuf[i].resize(elems(g.out[i]) * (dtype(g.out[i]) == QNN_DATATYPE_FLOAT_16 ? 2 : 4));
+        setBuf(g.out[i], g.obuf[i].data(), g.obuf[i].size());
+      }
+      g.ready = true;
+      gm[gname] = std::move(g);
+      ok++;
+    }
+    fprintf(stderr, "QNNMIX loaded group %s graphs=%d/%u\n", path.c_str(), ok, ng);
+    return ok > 0;
+  }
+
+  bool runNamed(const std::string &name, const std::vector<const float *> &ins,
+                std::vector<float *> &outs, double *ms = nullptr) {
+    auto it = gm_lookup_->find(name);
+    if (it == gm_lookup_->end()) return false;
+    return run(it->second, ins, outs, ms);
+  }
+  GraphMap *gm_lookup_ = nullptr;
+  void releaseGroup(GraphMap &gm) {
+    if (!gm.empty()) {
+      Qnn_ContextHandle_t ctx = gm.begin()->second.ctx;
+      if (ctx && qi.contextFree) qi.contextFree(ctx, nullptr);
+      gm.clear();
+    }
+    if (device && qi.deviceFree) qi.deviceFree(device);
+    if (backend && qi.backendFree) qi.backendFree(backend);
+    device = nullptr; backend = nullptr; ready = false; gm_lookup_ = nullptr;
   }
 };
 

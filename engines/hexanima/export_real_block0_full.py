@@ -15,6 +15,9 @@ from onnx import helper, TensorProto, numpy_helper
 S = int(sys.argv[1])
 OUT = sys.argv[2]
 DATA = sys.argv[3]
+DYNAMIC = int(sys.argv[4]) if len(sys.argv) > 4 else 0  # 1: mod/cos/sin as graph inputs
+BLK = int(sys.argv[5]) if len(sys.argv) > 5 else 0
+TAG = "full0" if (BLK == 0 and DYNAMIC == 0) else f"b{BLK:02d}"
 os.makedirs(OUT, exist_ok=True)
 URL = ("https://huggingface.co/martin-rizzo/Z-Image-Turbo-INT8-ConvRot-ComfyUI/"
        "resolve/main/z_image_turbo_int8_convrot_bf16emixed.safetensors")
@@ -54,7 +57,7 @@ def unrotate(q, s):
         out[:, off:off + GROUP] = W[:, off:off + GROUP] @ R
     return out
 
-P = "layers.0."
+P = f"layers.{BLK}."
 Wqkv = unrotate(st(P + "attention.qkv.weight"), st(P + "attention.qkv.weight_scale").reshape(-1))
 Wo = unrotate(st(P + "attention.out.weight"), st(P + "attention.out.weight_scale").reshape(-1))
 W1 = unrotate(st(P + "feed_forward.w1.weight"), st(P + "feed_forward.w1.weight_scale").reshape(-1))
@@ -64,7 +67,7 @@ n1a = st(P + "attention_norm1.weight").reshape(-1)
 n2a = st(P + "attention_norm2.weight").reshape(-1)
 n1f = st(P + "ffn_norm1.weight").reshape(-1)
 n2f = st(P + "ffn_norm2.weight").reshape(-1)
-gain = np.fromfile(os.path.join(DATA, "probe_data_gain_00.bin"), dtype=np.float32)
+gain = np.fromfile(os.path.join(DATA, f"probe_data_gain_{BLK:02d}.bin"), dtype=np.float32)
 qg, kg = gain[0:128], gain[128:256]
 assert np.allclose(gain[256:256 + DIM], n1a) or n1a.size == 1, "gain/n1a mismatch"
 
@@ -115,17 +118,15 @@ def golden(x):
     return x2 + gt_f * rms(dn, n2f)
 
 gld = golden(x0).astype(np.float32)
-gld.tofile(os.path.join(OUT, f"golden_full0_{S}.bin"))
-x0.tofile(os.path.join(OUT, f"input_full0_{S}.bin"))
-print(f"golden_full0_{S}: std={gld.std():.4f} max={np.abs(gld).max():.2f}", flush=True)
+gld.tofile(os.path.join(OUT, f"golden_{TAG}_{S}.bin"))
+x0.tofile(os.path.join(OUT, f"input_{TAG}_{S}.bin"))
+print(f"golden_{TAG}_{S}: std={gld.std():.4f} max={np.abs(gld).max():.2f}", flush=True)
 
 # ---- ONNX graph ----
 inits = {
     "Wqkv": np.ascontiguousarray(Wqkv.T), "Wo": np.ascontiguousarray(Wo.T),
     "Wug": np.ascontiguousarray(Wug.T), "Wdn": np.ascontiguousarray(W2.T),
     "n1a": n1a, "n2a": n2a, "n1f": n1f, "n2f": n2f, "qg": qg, "kg": kg,
-    "cos": np.broadcast_to(cos[:, None, :], (S, NHEAD, 64)).copy(),
-    "sin": np.broadcast_to(sin[:, None, :], (S, NHEAD, 64)).copy(),
     "sc_a": sc_a.ravel(), "sh_a": sh_a.ravel(), "gt_a": gt_a.ravel(),
     "sc_f": sc_f.ravel(), "sh_f": sh_f.ravel(), "gt_f": gt_f.ravel(),
     "eps": np.array(EPS, np.float32), "one": np.array(1.0, np.float32),
@@ -175,6 +176,22 @@ def rms_mod_nodes(name, xin, w, sc, sh, out):
     add("Add", ["one", sc], [name + "_1psc"])
     add("Mul", [name + "_n", name + "_1psc"], [name + "_m"])
     add("Add", [name + "_m", sh], [out])
+
+if DYNAMIC:
+    inits["cos"] = np.broadcast_to(cos[:, None, :], (S, NHEAD, 64)).copy()
+    inits["sin"] = np.broadcast_to(sin[:, None, :], (S, NHEAD, 64)).copy()
+    inits["mod"] = mod.reshape(6 * DIM)
+    # split the 6-slot modulation vector into named scalars
+    for nm, sl in [("sh_a", 0), ("sc_a", 1), ("gt_a", 2), ("sh_f", 3), ("sc_f", 4), ("gt_f", 5)]:
+        add("Slice", ["mod", "ms_" + nm, "me_" + nm, "ma_" + nm], [nm])
+        inits["ms_" + nm] = np.array([sl * DIM], np.int64)
+        inits["me_" + nm] = np.array([(sl + 1) * DIM], np.int64)
+        inits["ma_" + nm] = np.array([0], np.int64)
+else:
+    inits["cos"] = np.broadcast_to(cos[:, None, :], (S, NHEAD, 64)).copy()
+    inits["sin"] = np.broadcast_to(sin[:, None, :], (S, NHEAD, 64)).copy()
+    inits["sc_a"] = sc_a.ravel(); inits["sh_a"] = sh_a.ravel(); inits["gt_a"] = gt_a.ravel()
+    inits["sc_f"] = sc_f.ravel(); inits["sh_f"] = sh_f.ravel(); inits["gt_f"] = gt_f.ravel()
 
 # input norm + QKV
 rms_mod_nodes("a", "x", "n1a", "sc_a", "sh_a", "ha")
@@ -229,15 +246,20 @@ rms_nodes("dnrm", "dn", "n2f", "dnnorm")
 add("Mul", ["gt_f", "dnnorm"], ["fgated"])
 add("Add", ["x2", "fgated"], ["y"])
 
+inputs = [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, S, DIM])]
+if DYNAMIC:
+    inputs += [helper.make_tensor_value_info("mod", TensorProto.FLOAT, [6 * DIM]),
+               helper.make_tensor_value_info("cos", TensorProto.FLOAT, [1, S, NHEAD, 64]),
+               helper.make_tensor_value_info("sin", TensorProto.FLOAT, [1, S, NHEAD, 64])]
 g = helper.make_graph(
-    nodes, f"full0_{S}",
-    [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, S, DIM])],
+    nodes, f"{TAG}_{S}",
+    inputs,
     [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, S, DIM])],
     [numpy_helper.from_array(v, k) for k, v in inits.items()])
 m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 13)], ir_version=8)
 m.producer_name = "qnn-probe-real-block0-full"
 onnx.checker.check_model(m)
-name = f"full0_{S}"
+name = f"{TAG}_{S}"
 onnx.save(m, os.path.join(OUT, name + ".onnx"))
 with open(os.path.join(OUT, f"calib_{name}.txt"), "w") as f:
     for i in range(4):
