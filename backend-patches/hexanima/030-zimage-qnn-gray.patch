@@ -29,7 +29,7 @@ index 4e84d96..0ce4540 100644
  
  typedef float f32;
  static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-@@ -171,6 +174,36 @@ static int g_dump_step_n = 0;   // ZIMAGE_DUMP_STEP: which step to dump (default
+@@ -171,6 +174,39 @@ static int g_dump_step_n = 0;   // ZIMAGE_DUMP_STEP: which step to dump (default
  static bool g_log_steps = false;  // ZIMAGE_LOG_BLOCKS: per-block x_rms
  static int g_nw = 3;              // ZIMAGE_NW: HMX pool workers (1..5, default 3)
  static bool g_prof = false;       // ZIMAGE_PROF: per-block / per-stage timings
@@ -38,6 +38,8 @@ index 4e84d96..0ce4540 100644
 +// v69, so we switch domains explicitly around QNN blocks and force M_REL=1 on the last
 +// HMX block before a QNN block to release VTCM.
 +static bool g_qnn_gray = false;
++static std::string g_qnn_gname;
++static int g_qnn_bucket = 0;
 +static std::string g_qnn_gray_ctx;
 +static std::unordered_set<int> g_qnn_blocks;
 +static zqnn::Mix g_qnn;
@@ -57,6 +59,7 @@ index 4e84d96..0ce4540 100644
 +    fprintf(stderr, "QNNGRAY init failed\n"); return false;
 +  }
 +  if (!g_qnn.loadGroup(g_qnn_gray_ctx, g_qnn_graphs)) {
++    fprintf(stderr, "QNNGRAY loadGroup failed\n"); fflush(stderr);
 +    qnn_gray_release(); return false;
 +  }
 +  g_qnn.gm_lookup_ = &g_qnn_graphs;
@@ -66,18 +69,21 @@ index 4e84d96..0ce4540 100644
  static bool g_hprof = false;      // 021: ZIMAGE_HPROF, host-side timing breakdown (opt-in)
  struct HProf { double mod = 0, blob_sync = 0, blob_sync2 = 0, map = 0, invoke = 0, inv = 0, load = 0, wsync = 0, wait = 0, r2x = 0, x2r = 0; int blocks = 0; };
  static HProf g_hp;                // each field written by one thread only (loader vs main)
-@@ -462,15 +494,57 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
+@@ -462,15 +498,60 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
      if (!mods_ready.load()) mod_th.join();   // at most once, main thread only
      memcpy(mod, mods.data() + (size_t)bi * 6 * DIM, 6 * DIM * sizeof(f32));
      if (g_hprof) g_hp.mod += now() - tm0;
 -    meta[M_FIRST] = bi == 0 ? 1 : 0; meta[M_REL] = bi + 1 == (int)blocks.size() ? 1 : 0;
 +    const int bkt = (ntok <= 384) ? 384 : (ntok <= 1152 ? 1152 : 4224);
-+    char gname[64]; snprintf(gname, sizeof gname, "b%02d_%d", pk, bkt);
++    char gname[64];
++    if (!g_qnn_gname.empty()) snprintf(gname, sizeof gname, "%s", g_qnn_gname.c_str());
++    else snprintf(gname, sizeof gname, "b%02d_%d", pk, bkt);
 +    // g_qnn_graphs is only populated inside qnn_gray_ensure(), which is called
 +    // lazily on the first QNN block -> consulting it here made use_qnn always false.
 +    auto next_is_qnn = [&](int j) {
 +      if (!g_qnn_gray || j >= (int)blocks.size() || !g_qnn_blocks.count(blocks[j])) return false;
 +      const int nb = (ntok <= 384) ? 384 : (ntok <= 1152 ? 1152 : 4224);
++      if (g_qnn_bucket > 0 && nb != g_qnn_bucket) return false;
 +      return nb == 384 || nb == 1152 || nb == 4224;
 +    };
 +    const bool use_qnn = g_qnn_gray && g_qnn_blocks.count(pk) && next_is_qnn(bi);
@@ -129,7 +135,7 @@ index 4e84d96..0ce4540 100644
      if (g_prof && ok) {
        double tt[10], sum = 0; for (int i = 0; i < 10; i++) { tt[i] = bt[i] / 1000.0; sum += tt[i]; }
        fprintf(stderr, "ZT pk=%02d tot=%.1fms ln=%.1f qkv=%.1f attn=%.1f o=%.1f ran=%.1f fln=%.1f ug=%.1f dn=%.1f rfn=%.1f | as=%.1f qk=%.1f pv=%.1f sc=%.1f wt=%.1f fl=%.1f\n",
-@@ -786,6 +864,16 @@ int main(int argc, char **argv) {
+@@ -786,6 +867,18 @@ int main(int argc, char **argv) {
    { const char *v; if ((v = getenv("ZIMAGE_LOWRES"))) { g_lowres = atoi(v); if (g_lowres < 1) g_lowres = 1; if (g_lowres > 4) g_lowres = 4; } }
    { const char *v; if ((v = getenv("ZIMAGE_LOWRES_FULL_SIGMA"))) g_lowres_full_sigma = atof(v); }
    { const char *v; if ((v = getenv("ZIMAGE_LOWRES_X0_MIX"))) { g_lowres_x0_mix = atof(v); if (g_lowres_x0_mix < 0) g_lowres_x0_mix = 0; if (g_lowres_x0_mix > 1) g_lowres_x0_mix = 1; } }
@@ -141,7 +147,9 @@ index 4e84d96..0ce4540 100644
 +    std::string s = v ? v : "0,1";
 +    std::istringstream ss(s); std::string item;
 +    while (std::getline(ss, item, ',')) if (!item.empty()) g_qnn_blocks.insert(atoi(item.c_str()));
-+    fprintf(stderr, "QNNGRAY enabled ctx=%s blocks=%zu\n", g_qnn_gray_ctx.c_str(), g_qnn_blocks.size());
++    v = getenv("NM_ZIMAGE_QNN_GNAME"); if (v) g_qnn_gname = v;
++    v = getenv("NM_ZIMAGE_QNN_BUCKET"); if (v) g_qnn_bucket = atoi(v);
++    fprintf(stderr, "QNNGRAY enabled ctx=%s blocks=%zu gname=%s bkt=%d\n", g_qnn_gray_ctx.c_str(), g_qnn_blocks.size(), g_qnn_gname.c_str(), g_qnn_bucket);
 +  }
    rpcmem_init();
    struct remote_rpc_control_unsigned_module ud = {CDSP_DOMAIN_ID, 1};
