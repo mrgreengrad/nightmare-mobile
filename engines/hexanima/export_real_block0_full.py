@@ -259,23 +259,23 @@ onnx.checker.check_model(m)
 name = f"{TAG}_{S}"
 onnx.save(m, os.path.join(OUT, name + ".onnx"))
 with open(os.path.join(OUT, f"calib_{name}.txt"), "w") as f:
-    for i in range(4):
-        a = x0[:, (i * S) // 4:((i + 1) * S) // 4, :]
-        if a.shape[1] < 8: a = x0
-        p = os.path.join(OUT, f"calib_{name}_{i}.raw")
-        np.ascontiguousarray(a).tofile(p)
-        if DYNAMIC:
-            # QAIRT --input_list: one line per calibration draw, one path per graph input
-            # (space-separated, in graph input order: x mod cos sin).
-            s = a.shape[1]
-            pm = os.path.join(OUT, f"calib_{name}_{i}_mod.raw")
-            pc = os.path.join(OUT, f"calib_{name}_{i}_cos.raw")
-            ps = os.path.join(OUT, f"calib_{name}_{i}_sin.raw")
-            np.ascontiguousarray(mod.reshape(6 * DIM)).tofile(pm)
-            np.ascontiguousarray(np.broadcast_to(cos[:s, None, :], (s, NHEAD, 64))).tofile(pc)
-            np.ascontiguousarray(np.broadcast_to(sin[:s, None, :], (s, NHEAD, 64))).tofile(ps)
-            # Use explicit name:=path form: QAIRT may reorder DLC inputs (mod became input 0).
-            f.write(" ".join(["x:=" + p, "mod:=" + pm, "cos:=" + pc, "sin:=" + ps]) + "\n")
-        else:
+    if DYNAMIC:
+        # batch=1: exactly one calibration file per input, using explicit name:=path
+        # (QAIRT may reorder DLC inputs, and expects files populated = 1 per input).
+        px = os.path.join(OUT, f"calib_{name}_x.raw")
+        pm = os.path.join(OUT, f"calib_{name}_mod.raw")
+        pc = os.path.join(OUT, f"calib_{name}_cos.raw")
+        ps = os.path.join(OUT, f"calib_{name}_sin.raw")
+        np.ascontiguousarray(x0).tofile(px)
+        np.ascontiguousarray(mod.reshape(6 * DIM)).tofile(pm)
+        np.ascontiguousarray(np.broadcast_to(cos[:, None, :], (S, NHEAD, 64))).tofile(pc)
+        np.ascontiguousarray(np.broadcast_to(sin[:, None, :], (S, NHEAD, 64))).tofile(ps)
+        f.write(" ".join(["x:=" + px, "mod:=" + pm, "cos:=" + pc, "sin:=" + ps]) + "\n")
+    else:
+        for i in range(4):
+            a = x0[:, (i * S) // 4:((i + 1) * S) // 4, :]
+            if a.shape[1] < 8: a = x0
+            p = os.path.join(OUT, f"calib_{name}_{i}.raw")
+            np.ascontiguousarray(a).tofile(p)
             f.write(p + "\n")
 print(f"{name}: nodes={len(nodes)}", flush=True)
