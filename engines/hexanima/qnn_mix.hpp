@@ -29,8 +29,6 @@
 
 namespace zqnn {
 
-typedef std::unordered_map<std::string, Graph> QnnGraphMap;
-
 static QNN_INTERFACE_VER_TYPE qi;
 static QNN_SYSTEM_INTERFACE_VER_TYPE qsi;
 
@@ -111,6 +109,8 @@ static void rows_to_crouton(const float *src, uint16_t *dst, int T, int NCB = 12
         }
       }
 }
+
+typedef std::unordered_map<std::string, struct Graph> QnnGraphMap;
 
 struct Graph {
   Qnn_ContextHandle_t ctx = nullptr;
