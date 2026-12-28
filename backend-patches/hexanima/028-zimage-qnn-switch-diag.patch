@@ -1,0 +1,25 @@
+diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
+index 2db669a..f3b0528 100644
+--- a/zimage/zimagerun/zimagerun.cpp
++++ b/zimage/zimagerun/zimagerun.cpp
+@@ -861,6 +861,20 @@ int main(int argc, char **argv) {
+       bool dok = g_qnn.run(g_qnn_pre[1], din, dout, &dms);
+       fprintf(stderr, "QNNDIAG pre1152 ok=%d ms=%.2f out0=%.4f\n", (int)dok, dms, o[0]);
+       fflush(stderr);
++    } else if (getenv("NM_ZIMAGE_QNN_SWITCH")) {
++      // 028 diag: run one full QNN block (incl. RoPE+Attn), then FULLY release
++      // QNN context/device/backend BEFORE mega_open so HMX can take over CDSP.
++      zqnn::Graph g0;
++      if (g_qnn.load(g_qnn_ctxdir + "/qnn_full0_384.bin", g0)) {
++        std::vector<f32> d((size_t)384 * 3840, 0.01f), o((size_t)384 * 3840, 0.f);
++        std::vector<const f32 *> din = {d.data()}; std::vector<f32 *> dout = {o.data()};
++        double dms = 0;
++        bool dok = g_qnn.run(g0, din, dout, &dms);
++        fprintf(stderr, "QSWITCH qnn ok=%d ms=%.2f out0=%.4f\n", (int)dok, dms, o[0]);
++        fflush(stderr);
++      }
++      g_qnn.releaseAll(nullptr, nullptr, 0, &g0);
++      g_qnn_mix = false;   // rest of the run is pure HMX
+     } else {
+       const char *sz[3] = {"384", "1152", "4224"};
+       for (int b = 0; b < 3; b++) {
