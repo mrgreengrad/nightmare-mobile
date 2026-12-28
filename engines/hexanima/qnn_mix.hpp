@@ -29,7 +29,7 @@
 
 namespace zqnn {
 
-typedef std::unordered_map<std::string, Graph> GraphMap;
+typedef std::unordered_map<std::string, Graph> QnnGraphMap;
 
 static QNN_INTERFACE_VER_TYPE qi;
 static QNN_SYSTEM_INTERFACE_VER_TYPE qsi;
@@ -254,7 +254,7 @@ class Mix {
 
   // Load ONE context binary containing multiple graphs (shared weights across
   // shape buckets / blocks), retrieving every graph by name.
-  bool loadGroup(const std::string &path, GraphMap &gm) {
+  bool loadGroup(const std::string &path, QnnGraphMap &gm) {
     if (!ready) return false;
     auto bin = readFile(path);
     if (bin.empty()) { fprintf(stderr, "QNNMIX cannot read %s\n", path.c_str()); return false; }
@@ -302,8 +302,8 @@ class Mix {
     if (it == gm_lookup_->end()) return false;
     return run(it->second, ins, outs, ms);
   }
-  GraphMap *gm_lookup_ = nullptr;
-  void releaseGroup(GraphMap &gm) {
+  QnnGraphMap *gm_lookup_ = nullptr;
+  void releaseGroup(QnnGraphMap &gm) {
     if (!gm.empty()) {
       Qnn_ContextHandle_t ctx = gm.begin()->second.ctx;
       if (ctx && qi.contextFree) qi.contextFree(ctx, nullptr);
