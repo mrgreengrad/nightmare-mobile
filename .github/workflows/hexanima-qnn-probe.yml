@@ -19,7 +19,7 @@ on:
         description: "l0 = single MatMul, l1a = multi-MatMul+AdaLN chain, l1b = isolated rope/qkv_split/attn, real0 = real-weight block0"
         default: "l0"
         type: choice
-        options: [l0, l1a, l1b, real0, real0split, share, full0, gray0, gray1]
+        options: [l0, l1a, l1b, real0, real0split, share, full0, gray0, gray1, gray2]
 
 permissions:
   contents: read
@@ -215,12 +215,13 @@ jobs:
             echo "::endgroup::"
           fi
 
-          if [ "$LEVEL" = "gray0" ] || [ "$LEVEL" = "gray1" ]; then
-            GOUT=$([ "$LEVEL" = "gray1" ] && echo qnn_g1 || echo qnn_g0)
-            SHAPES=$([ "$LEVEL" = "gray1" ] && echo 1152 || echo "384 1152 4224")
+          if [ "$LEVEL" = "gray0" ] || [ "$LEVEL" = "gray1" ] || [ "$LEVEL" = "gray2" ]; then
+            GOUT=$([ "$LEVEL" = "gray2" ] && echo qnn_g2 || { [ "$LEVEL" = "gray1" ] && echo qnn_g1 || echo qnn_g0; })
+            SHAPES=$([ "$LEVEL" = "gray1" ] || [ "$LEVEL" = "gray2" ] && echo 1152 || echo "384 1152 4224")
+            BLOCKS=$([ "$LEVEL" = "gray2" ] && echo 0 || echo "0 1")
             DLCS=""
             GNAME_ARR=()
-            for B in 0 1; do
+            for B in $BLOCKS; do
               for S in $SHAPES; do
                 N="b$(printf '%02d' $B)_$S"
                 echo "::group::$N export + quantize"
@@ -264,6 +265,8 @@ jobs:
             ${{ runner.temp }}/ctx/qnn_g0.finalize.log
             ${{ runner.temp }}/ctx/qnn_g1.info.json
             ${{ runner.temp }}/ctx/qnn_g1.finalize.log
+            ${{ runner.temp }}/ctx/qnn_g2.info.json
+            ${{ runner.temp }}/ctx/qnn_g2.finalize.log
             ${{ runner.temp }}/ctx/golden_*.bin
             ${{ runner.temp }}/ctx/input_*.bin
       - uses: actions/upload-artifact@v4
@@ -296,6 +299,11 @@ jobs:
         with:
           name: hexanima-qnn-probe-g1
           path: ${{ runner.temp }}/ctx/qnn_g1.bin
+      - uses: actions/upload-artifact@v4
+        if: env.LEVEL == 'gray2'
+        with:
+          name: hexanima-qnn-probe-g2
+          path: ${{ runner.temp }}/ctx/qnn_g2.bin
       - uses: actions/upload-artifact@v4
         if: env.LEVEL == 'real0split' || env.LEVEL == 'full0'
         with:
