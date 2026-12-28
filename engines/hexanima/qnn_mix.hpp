@@ -234,7 +234,11 @@ class Mix {
 
   // ins/outs are fp32 row-major; QNN tensor IO is fp32 (preserve_io_datatype).
   bool run(Graph &g, const std::vector<const float *> &ins, std::vector<float *> &outs, double *ms = nullptr) {
-    if (!g.ready || ins.size() != g.in.size() || outs.size() != g.out.size()) return false;
+    if (!g.ready || ins.size() != g.in.size() || outs.size() != g.out.size()) {
+      fprintf(stderr, "QNNMIX run mismatch ready=%d in=%zu/%zu out=%zu/%zu\n",
+              (int)g.ready, ins.size(), g.in.size(), outs.size(), g.out.size());
+      return false;
+    }
     for (size_t i = 0; i < ins.size(); i++)
       memcpy(g.ibuf[i].data(), ins[i], g.ibuf[i].size());
     auto t0 = std::chrono::steady_clock::now();
@@ -289,6 +293,7 @@ class Mix {
         setBuf(g.out[i], g.obuf[i].data(), g.obuf[i].size());
       }
       g.ready = true;
+      fprintf(stderr, "QNNMIX graph %s in=%u out=%u\n", gname, nin, nout);
       gm[gname] = std::move(g);
       ok++;
     }
@@ -299,7 +304,10 @@ class Mix {
   bool runNamed(const std::string &name, const std::vector<const float *> &ins,
                 std::vector<float *> &outs, double *ms = nullptr) {
     auto it = gm_lookup_->find(name);
-    if (it == gm_lookup_->end()) return false;
+    if (it == gm_lookup_->end()) {
+      fprintf(stderr, "QNNMIX runNamed miss %s (n=%zu)\n", name.c_str(), gm_lookup_->size());
+      return false;
+    }
     return run(it->second, ins, outs, ms);
   }
   QnnGraphMap *gm_lookup_ = nullptr;
