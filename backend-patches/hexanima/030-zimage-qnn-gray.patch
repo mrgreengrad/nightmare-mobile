@@ -29,7 +29,7 @@ index 4e84d96..0ce4540 100644
  
  typedef float f32;
  static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-@@ -171,6 +174,40 @@ static int g_dump_step_n = 0;   // ZIMAGE_DUMP_STEP: which step to dump (default
+@@ -171,6 +174,52 @@ static int g_dump_step_n = 0;   // ZIMAGE_DUMP_STEP: which step to dump (default
  static bool g_log_steps = false;  // ZIMAGE_LOG_BLOCKS: per-block x_rms
  static int g_nw = 3;              // ZIMAGE_NW: HMX pool workers (1..5, default 3)
  static bool g_prof = false;       // ZIMAGE_PROF: per-block / per-stage timings
@@ -67,10 +67,22 @@ index 4e84d96..0ce4540 100644
 +  fprintf(stderr, "QNNGRAY loaded graphs=%zu\n", g_qnn_graphs.size()); fflush(stderr);
 +  return true;
 +}
++static void qnn_gray_pretest(int phase) {
++  if (!qnn_gray_ensure()) return;
++  std::vector<f32> x((size_t)1152 * 3840, 0.01f), y((size_t)1152 * 3840, 0.f);
++  std::vector<f32> md(6 * 3840, 0.01f), cs((size_t)1152 * 30 * 64, 1.f), sn((size_t)1152 * 30 * 64, 0.f);
++  std::vector<const f32 *> qin = {x.data(), md.data(), cs.data(), sn.data()};
++  std::vector<f32 *> qout = {y.data()};
++  double qms = 0;
++  bool ok = g_qnn.runNamed("b00_1152", qin, qout, &qms);
++  fprintf(stderr, "QNNGRAY pretest phase=%d ok=%d ms=%.2f out0=%.4f\n", phase, (int)ok, qms, y[0]);
++  fflush(stderr);
++  qnn_gray_release();
++}
  static bool g_hprof = false;      // 021: ZIMAGE_HPROF, host-side timing breakdown (opt-in)
  struct HProf { double mod = 0, blob_sync = 0, blob_sync2 = 0, map = 0, invoke = 0, inv = 0, load = 0, wsync = 0, wait = 0, r2x = 0, x2r = 0; int blocks = 0; };
  static HProf g_hp;                // each field written by one thread only (loader vs main)
-@@ -462,15 +499,72 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
+@@ -462,15 +511,72 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
      if (!mods_ready.load()) mod_th.join();   // at most once, main thread only
      memcpy(mod, mods.data() + (size_t)bi * 6 * DIM, 6 * DIM * sizeof(f32));
      if (g_hprof) g_hp.mod += now() - tm0;
@@ -148,7 +160,7 @@ index 4e84d96..0ce4540 100644
      if (g_prof && ok) {
        double tt[10], sum = 0; for (int i = 0; i < 10; i++) { tt[i] = bt[i] / 1000.0; sum += tt[i]; }
        fprintf(stderr, "ZT pk=%02d tot=%.1fms ln=%.1f qkv=%.1f attn=%.1f o=%.1f ran=%.1f fln=%.1f ug=%.1f dn=%.1f rfn=%.1f | as=%.1f qk=%.1f pv=%.1f sc=%.1f wt=%.1f fl=%.1f\n",
-@@ -786,6 +880,19 @@ int main(int argc, char **argv) {
+@@ -786,7 +892,25 @@ int main(int argc, char **argv) {
    { const char *v; if ((v = getenv("ZIMAGE_LOWRES"))) { g_lowres = atoi(v); if (g_lowres < 1) g_lowres = 1; if (g_lowres > 4) g_lowres = 4; } }
    { const char *v; if ((v = getenv("ZIMAGE_LOWRES_FULL_SIGMA"))) g_lowres_full_sigma = atof(v); }
    { const char *v; if ((v = getenv("ZIMAGE_LOWRES_X0_MIX"))) { g_lowres_x0_mix = atof(v); if (g_lowres_x0_mix < 0) g_lowres_x0_mix = 0; if (g_lowres_x0_mix > 1) g_lowres_x0_mix = 1; } }
@@ -166,5 +178,11 @@ index 4e84d96..0ce4540 100644
 +    fprintf(stderr, "QNNGRAY enabled ctx=%s blocks=%zu gname=%s bkt=%d\n", g_qnn_gray_ctx.c_str(), g_qnn_blocks.size(), g_qnn_gname.c_str(), g_qnn_bucket);
 +  }
    rpcmem_init();
++  { const char *v = getenv("NM_ZIMAGE_QNN_PRETEST");
++    if (g_qnn_gray && v && atoi(v) == 2) qnn_gray_pretest(2); }
    struct remote_rpc_control_unsigned_module ud = {CDSP_DOMAIN_ID, 1};
    remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &ud, sizeof ud);
++  if (mega_open(mega_URI CDSP_DOMAIN, &g_h)) { fprintf(stderr, "mega_open failed\n"); return 1; }
++  { const char *v = getenv("NM_ZIMAGE_QNN_PRETEST");
++    if (g_qnn_gray && v && atoi(v) == 1) qnn_gray_pretest(1); }
+   printf("ready\n");
