@@ -150,10 +150,10 @@ def rms_nodes(name, xin, w, out):
     add("Mul", [name + "_nr", w], [out])
 
 def rms_mod_nodes(name, xin, w, sc, sh, out):
-    return rms_nodes(name, xin, w, name + "_n") + [
-        helper.make_node("Add", ["one", sc], [name + "_1psc"]),
-        helper.make_node("Mul", [name + "_n", name + "_1psc"], [name + "_m"]),
-        helper.make_node("Add", [name + "_m", sh], [out])]
+    rms_nodes(name, xin, w, name + "_n")
+    add("Add", ["one", sc], [name + "_1psc"])
+    add("Mul", [name + "_n", name + "_1psc"], [name + "_m"])
+    add("Add", [name + "_m", sh], [out])
 
 # input norm + QKV
 rms_mod_nodes("a", "x", "n1a", "sc_a", "sh_a", "ha")
