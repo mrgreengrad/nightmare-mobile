@@ -16,6 +16,4 @@
 020-zimage-dn-splitk4.patch
 021-zimage-host-prof.patch
 022-zimage-mod-precompute.patch
-026-zimage-qnn-mix.patch
-
-028-zimage-qnn-switch-diag.patch
+026-zimage-qnn-mix-switch.patch
