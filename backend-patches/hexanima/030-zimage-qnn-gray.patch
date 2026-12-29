@@ -9,7 +9,7 @@ index c29594e..266f055 100644
 +
 +/* 030: incremental QNN W8A8 gray replacement via explicit CDSP domain switching. */
 diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
-index 4e84d96..ff487d4 100644
+index 4e84d96..7f41d10 100644
 --- a/zimage/zimagerun/zimagerun.cpp
 +++ b/zimage/zimagerun/zimagerun.cpp
 @@ -28,6 +28,8 @@
@@ -29,7 +29,7 @@ index 4e84d96..ff487d4 100644
  
  typedef float f32;
  static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-@@ -171,6 +174,78 @@ static int g_dump_step_n = 0;   // ZIMAGE_DUMP_STEP: which step to dump (default
+@@ -171,6 +174,88 @@ static int g_dump_step_n = 0;   // ZIMAGE_DUMP_STEP: which step to dump (default
  static bool g_log_steps = false;  // ZIMAGE_LOG_BLOCKS: per-block x_rms
  static int g_nw = 3;              // ZIMAGE_NW: HMX pool workers (1..5, default 3)
  static bool g_prof = false;       // ZIMAGE_PROF: per-block / per-stage timings
@@ -43,6 +43,7 @@ index 4e84d96..ff487d4 100644
 +static bool g_qnn_teardown = false;
 +static bool g_qnn_multi = false;   // NM_ZIMAGE_QNN_MULTI: ctx is a dir of bNN_<bkt>.bin
 +static bool g_qnn_keep = false;    // NM_ZIMAGE_QNN_KEEP: keep loaded contexts across blocks/steps
++static std::vector<std::string> g_qnn_gfiles;  // NM_ZIMAGE_QNN_GROUP_FILES: multi-graph context files
 +static std::string g_qnn_gray_ctx;
 +static std::unordered_set<int> g_qnn_blocks;
 +static zqnn::Mix g_qnn;
@@ -69,6 +70,15 @@ index 4e84d96..ff487d4 100644
 +      qnn_gray_release(); return false;
 +    }
 +    fprintf(stderr, "QNNGRAY loaded graphs=%zu\n", g_qnn_graphs.size()); fflush(stderr);
++  } else if (!g_qnn_gfiles.empty()) {
++    fprintf(stderr, "QNNGRAY multi-group ctxdir=%s files=%zu\n", g_qnn_gray_ctx.c_str(), g_qnn_gfiles.size()); fflush(stderr);
++    for (size_t k = 0; k < g_qnn_gfiles.size(); k++) {
++      std::string path = g_qnn_gray_ctx + "/" + g_qnn_gfiles[k];
++      if (!g_qnn.loadGroup(path, g_qnn_graphs))
++        fprintf(stderr, "QNNGRAY group %s failed\n", path.c_str());
++      fflush(stderr);
++    }
++    fprintf(stderr, "QNNGRAY loaded graphs=%zu\n", g_qnn_graphs.size()); fflush(stderr);
 +  } else {
 +    fprintf(stderr, "QNNGRAY multi ctxdir=%s\n", g_qnn_gray_ctx.c_str()); fflush(stderr);
 +  }
@@ -77,7 +87,7 @@ index 4e84d96..ff487d4 100644
 +static bool qnn_gray_ensure_graph(const char *gname) {
 +  if (!qnn_gray_ensure()) return false;
 +  if (g_qnn_graphs.find(gname) != g_qnn_graphs.end()) return true;
-+  if (!g_qnn_multi) return false;
++  if (!g_qnn_multi || !g_qnn_gfiles.empty()) return false;
 +  std::string path = g_qnn_gray_ctx + "/" + gname + ".bin";
 +  zqnn::Graph g;
 +  if (!g_qnn.load(path, g)) {
@@ -108,7 +118,7 @@ index 4e84d96..ff487d4 100644
  static bool g_hprof = false;      // 021: ZIMAGE_HPROF, host-side timing breakdown (opt-in)
  struct HProf { double mod = 0, blob_sync = 0, blob_sync2 = 0, map = 0, invoke = 0, inv = 0, load = 0, wsync = 0, wait = 0, r2x = 0, x2r = 0; int blocks = 0; };
  static HProf g_hp;                // each field written by one thread only (loader vs main)
-@@ -462,15 +537,72 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
+@@ -462,15 +547,72 @@ static void run_blocks(const std::vector<int> &blocks, const std::vector<bool> &
      if (!mods_ready.load()) mod_th.join();   // at most once, main thread only
      memcpy(mod, mods.data() + (size_t)bi * 6 * DIM, 6 * DIM * sizeof(f32));
      if (g_hprof) g_hp.mod += now() - tm0;
@@ -186,7 +196,7 @@ index 4e84d96..ff487d4 100644
      if (g_prof && ok) {
        double tt[10], sum = 0; for (int i = 0; i < 10; i++) { tt[i] = bt[i] / 1000.0; sum += tt[i]; }
        fprintf(stderr, "ZT pk=%02d tot=%.1fms ln=%.1f qkv=%.1f attn=%.1f o=%.1f ran=%.1f fln=%.1f ug=%.1f dn=%.1f rfn=%.1f | as=%.1f qk=%.1f pv=%.1f sc=%.1f wt=%.1f fl=%.1f\n",
-@@ -786,10 +918,29 @@ int main(int argc, char **argv) {
+@@ -786,10 +928,31 @@ int main(int argc, char **argv) {
    { const char *v; if ((v = getenv("ZIMAGE_LOWRES"))) { g_lowres = atoi(v); if (g_lowres < 1) g_lowres = 1; if (g_lowres > 4) g_lowres = 4; } }
    { const char *v; if ((v = getenv("ZIMAGE_LOWRES_FULL_SIGMA"))) g_lowres_full_sigma = atof(v); }
    { const char *v; if ((v = getenv("ZIMAGE_LOWRES_X0_MIX"))) { g_lowres_x0_mix = atof(v); if (g_lowres_x0_mix < 0) g_lowres_x0_mix = 0; if (g_lowres_x0_mix > 1) g_lowres_x0_mix = 1; } }
@@ -203,6 +213,8 @@ index 4e84d96..ff487d4 100644
 +    v = getenv("NM_ZIMAGE_QNN_TEARDOWN"); g_qnn_teardown = v && atoi(v) > 0;
 +    v = getenv("NM_ZIMAGE_QNN_MULTI"); g_qnn_multi = v && atoi(v) > 0;
 +    v = getenv("NM_ZIMAGE_QNN_KEEP"); g_qnn_keep = v && atoi(v) > 0;
++    v = getenv("NM_ZIMAGE_QNN_GROUP_FILES");
++    if (v) { std::string s = v; std::istringstream ss(s); std::string it; while (std::getline(ss, it, ',')) if (!it.empty()) g_qnn_gfiles.push_back(it); }
 +    fprintf(stderr, "QNNGRAY enabled ctx=%s blocks=%zu gname=%s bkt=%d multi=%d keep=%d\n", g_qnn_gray_ctx.c_str(), g_qnn_blocks.size(), g_qnn_gname.c_str(), g_qnn_bucket, (int)g_qnn_multi, (int)g_qnn_keep);
 +  }
    rpcmem_init();
