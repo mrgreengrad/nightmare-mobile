@@ -189,9 +189,10 @@ class Mix {
     auto bin = readFile(path);
     if (bin.empty()) { fprintf(stderr, "QNNMIX cannot read %s\n", path.c_str()); return false; }
     QnnSystemContext_Handle_t sh = nullptr;
-    if (qsi.systemContextCreate(&sh) != QNN_SUCCESS) return false;
+    if (qsi.systemContextCreate(&sh) != QNN_SUCCESS) { fprintf(stderr, "QNNMIX sysCreate fail\n"); return false; }
     const QnnSystemContext_BinaryInfo_t *bi = nullptr; Qnn_ContextBinarySize_t bis = 0;
-    if (qsi.systemContextGetBinaryInfo(sh, bin.data(), bin.size(), &bi, &bis) != QNN_SUCCESS) return false;
+    auto sgr = qsi.systemContextGetBinaryInfo(sh, bin.data(), bin.size(), &bi, &bis);
+    if (sgr != QNN_SUCCESS) { fprintf(stderr, "QNNMIX getBinaryInfo fail 0x%lx size=%zu\n", (unsigned long)sgr, bin.size()); return false; }
     const QnnSystemContext_GraphInfo_t *gi = nullptr;
     if (bi->version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_1) gi = bi->contextBinaryInfoV1.graphs;
     else if (bi->version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_2) gi = bi->contextBinaryInfoV2.graphs;
@@ -200,8 +201,10 @@ class Mix {
     if (gi->version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1) { auto &v = gi->graphInfoV1; gname = v.graphName; nin = v.numGraphInputs; gin = v.graphInputs; nout = v.numGraphOutputs; gout = v.graphOutputs; }
     else if (gi->version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_2) { auto &v = gi->graphInfoV2; gname = v.graphName; nin = v.numGraphInputs; gin = v.graphInputs; nout = v.numGraphOutputs; gout = v.graphOutputs; }
     else { auto &v = gi->graphInfoV3; gname = v.graphName; nin = v.numGraphInputs; gin = v.graphInputs; nout = v.numGraphOutputs; gout = v.graphOutputs; }
-    if (qi.contextCreateFromBinary(backend, device, nullptr, bin.data(), bin.size(), &g.ctx, nullptr) != QNN_SUCCESS) return false;
-    if (qi.graphRetrieve(g.ctx, gname, &g.graph) != QNN_SUCCESS) return false;
+    auto ccr2 = qi.contextCreateFromBinary(backend, device, nullptr, bin.data(), bin.size(), &g.ctx, nullptr);
+    if (ccr2 != QNN_SUCCESS) { fprintf(stderr, "QNNMIX single contextCreateFromBinary fail 0x%lx size=%zu\n", (unsigned long)ccr2, bin.size()); return false; }
+    auto grr = qi.graphRetrieve(g.ctx, gname, &g.graph);
+    if (grr != QNN_SUCCESS) { fprintf(stderr, "QNNMIX graphRetrieve %s fail 0x%lx\n", gname, (unsigned long)grr); return false; }
     g.in.assign(gin, gin + nin); g.out.assign(gout, gout + nout);
     g.ibuf.resize(nin); g.obuf.resize(nout);
     for (uint32_t i = 0; i < nin; i++) {
@@ -274,7 +277,8 @@ class Mix {
     else { ng = bi->contextBinaryInfoV3.numGraphs; gi = bi->contextBinaryInfoV3.graphs; }
     if (!gi || !ng) { fprintf(stderr, "QNNMIX no graphs in %s\n", path.c_str()); return false; }
     Qnn_ContextHandle_t ctx = nullptr;
-    if (qi.contextCreateFromBinary(backend, device, nullptr, bin.data(), bin.size(), &ctx, nullptr) != QNN_SUCCESS) return false;
+    auto ccr = qi.contextCreateFromBinary(backend, device, nullptr, bin.data(), bin.size(), &ctx, nullptr);
+    if (ccr != QNN_SUCCESS) { fprintf(stderr, "QNNMIX contextCreateFromBinary group fail 0x%lx size=%zu graphs=%u\n", (unsigned long)ccr, bin.size(), ng); return false; }
     int ok = 0;
     for (uint32_t k = 0; k < ng; k++) {
       const char *gname; uint32_t nin, nout; Qnn_Tensor_t *gin, *gout;
