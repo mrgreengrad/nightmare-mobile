@@ -32,6 +32,12 @@ namespace zqnn {
 static QNN_INTERFACE_VER_TYPE qi;
 static QNN_SYSTEM_INTERFACE_VER_TYPE qsi;
 
+static void qnnLogCb(const char *fmt, QnnLog_Level_t level, uint64_t ts, va_list va) {
+  (void)level; (void)ts;
+  vfprintf(stderr, fmt, va);
+  fflush(stderr);
+}
+static Qnn_LogHandle_t g_logh = nullptr;
 static uint32_t elems(const Qnn_Tensor_t &t) {
   uint32_t rank = t.version == QNN_TENSOR_VERSION_1 ? t.v1.rank : t.v2.rank;
   const uint32_t *d = t.version == QNN_TENSOR_VERSION_1 ? t.v1.dimensions : t.v2.dimensions;
@@ -158,7 +164,9 @@ class Mix {
     const QnnSystemInterface_t **sprovs = nullptr; uint32_t nsp = 0;
     if (((GetSP)dlsym(hs, "QnnSystemInterface_getProviders"))(&sprovs, &nsp) != QNN_SUCCESS || !nsp) return false;
     qsi = sprovs[0]->QNN_SYSTEM_INTERFACE_VER_NAME;
-    if (qi.backendCreate(nullptr, nullptr, &backend) != QNN_SUCCESS) return false;
+    if (qi.logCreate) { if (qi.logCreate(qnnLogCb, QNN_LOG_LEVEL_INFO, &g_logh) != QNN_SUCCESS) g_logh = nullptr; }
+    Qnn_ErrorHandle_t bcr = qi.backendCreate(g_logh, nullptr, &backend);
+    if (bcr != QNN_SUCCESS) { fprintf(stderr, "QNNMIX backendCreate fail 0x%lx\n", (unsigned long)bcr); return false; }
     if (qi.deviceCreate(nullptr, nullptr, &device) != QNN_SUCCESS) return false;
     QnnDevice_Infrastructure_t infra = nullptr;
     if (qi.deviceGetInfrastructure && qi.deviceGetInfrastructure(&infra) == QNN_SUCCESS && infra) {
