@@ -11,10 +11,10 @@ index c29594e..41f73e5 100644
     cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
  #include <stdint.h>
 diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
-index c25883c..d2fc544 100644
+index c25883c..291e6c0 100644
 --- a/zimage/hexagon/mega/blk.c
 +++ b/zimage/hexagon/mega/blk.c
-@@ -308,6 +308,145 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
+@@ -308,6 +308,143 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
        if (HAP_compute_res_hmx_lock(ctx)) { *rc = -2; return 0; }
      }
      if (tr) { *rc = -77; HAP_compute_res_hmx_unlock(ctx); return 0; } }
@@ -27,8 +27,6 @@ index c25883c..d2fc544 100644
 +    extern void hmx8_acc_deep_cm(const uint8_t *, uint32_t, const uint8_t *, uint32_t);
 +    extern void hmx8_acc_deep_sm(const uint8_t *, uint32_t, const uint8_t *, uint32_t);
 +    extern void hmx8_st_cmsat(uint8_t *, uint32_t);
-+    extern void hmx_acc(const uint8_t *, uint32_t, const uint8_t *, uint32_t);
-+    extern void hmx_store(const uint8_t *, uint32_t);
 +#define SYNC(p_, n_) do { for (char *c_ = (char *)(p_); c_ < (char *)(p_) + (n_); c_ += 32) Q6_dccleaninva_A(c_); } while (0)
 +    static int g_done = 0;
 +    if (g_done) goto done;
