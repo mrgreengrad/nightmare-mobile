@@ -11,10 +11,10 @@ index c29594e..41f73e5 100644
     cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
  #include <stdint.h>
 diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
-index c25883c..291e6c0 100644
+index c25883c..264a1fd 100644
 --- a/zimage/hexagon/mega/blk.c
 +++ b/zimage/hexagon/mega/blk.c
-@@ -308,6 +308,143 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
+@@ -308,6 +308,144 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
        if (HAP_compute_res_hmx_lock(ctx)) { *rc = -2; return 0; }
      }
      if (tr) { *rc = -77; HAP_compute_res_hmx_unlock(ctx); return 0; } }
@@ -147,6 +147,7 @@ index c25883c..291e6c0 100644
 +    memcpy(pr + 71680, po, 2048);
 +    memcpy(pr + 73728, pw, 2048);
 +
++    SYNC(pr, 77824);
 +    /* ---- restore bias exactly ---- */
 +    for (int i = 0; i < 64; i++) ((uint32_t *)pb)[i] = saved[i];
 +    SYNC(pb, 256);
