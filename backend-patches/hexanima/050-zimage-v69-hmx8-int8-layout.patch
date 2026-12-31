@@ -1,0 +1,240 @@
+diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
+index c29594e..41f73e5 100644
+--- a/moss/hexagon/mega/kern.h
++++ b/moss/hexagon/mega/kern.h
+@@ -5,6 +5,7 @@
+ /* 020: Z-Image W_DN split-K x4 (kernel tree only). */
+ /* 021: Z-Image host-side timing probe (runner host side only). */
+ /* 022: Z-Image AdaLN mod precompute on background CPU thread (runner host side only). */
++/* 050: v69 INT8 HMX layout + throughput probe (opt-in mode 99). */
+ /* Z-Image kernel tree is generated from this MOSS tree (see backend-patches/hexanima/011):
+    cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
+ #include <stdint.h>
+diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
+index c25883c..d2fc544 100644
+--- a/zimage/hexagon/mega/blk.c
++++ b/zimage/hexagon/mega/blk.c
+@@ -308,6 +308,145 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
+       if (HAP_compute_res_hmx_lock(ctx)) { *rc = -2; return 0; }
+     }
+     if (tr) { *rc = -77; HAP_compute_res_hmx_unlock(ctx); return 0; } }
++
++  if (meta[M_MODE] == 99) {   /* 050: v69 INT8 HMX layout + throughput probe */
++    extern void hmx8_clr(void);
++    extern void hmx8_bias2(uint32_t);
++    extern void hmx8_bias_store(uint32_t);
++    extern void hmx8_acc_deep_cm32(const uint8_t *, uint32_t, const uint8_t *, uint32_t);
++    extern void hmx8_acc_deep_cm(const uint8_t *, uint32_t, const uint8_t *, uint32_t);
++    extern void hmx8_acc_deep_sm(const uint8_t *, uint32_t, const uint8_t *, uint32_t);
++    extern void hmx8_st_cmsat(uint8_t *, uint32_t);
++    extern void hmx_acc(const uint8_t *, uint32_t, const uint8_t *, uint32_t);
++    extern void hmx_store(const uint8_t *, uint32_t);
++#define SYNC(p_, n_) do { for (char *c_ = (char *)(p_); c_ < (char *)(p_) + (n_); c_ += 32) Q6_dccleaninva_A(c_); } while (0)
++    static int g_done = 0;
++    if (g_done) goto done;
++    g_done = 1;
++    uint8_t *pa = vt, *pw = vt + 65536, *pb = vt + 131072, *po = vt + 196608;
++    uint8_t *pr = (uint8_t *)(blob + meta[M_MID]);
++    memset(pr, 0, 77824);
++    uint32_t saved[64] __attribute__((aligned(128)));
++    memset(pb, 0, 256); SYNC(pb, 256);
++    hmx8_bias_store((uint32_t)(uintptr_t)pb);
++    SYNC(pb, 256);
++    for (int i = 0; i < 64; i++) saved[i] = ((uint32_t *)pb)[i];
++    memcpy(pr, saved, 256);
++    /* V=512 (0x6000) + input bias -32768 (HI=0xFFFF8000) -> out_u8 = sat_u8(acc) */
++    for (int i = 0; i < 32; i++) ((uint32_t *)pb)[i] = 0x00006000u;
++    for (int i = 0; i < 32; i++) ((uint32_t *)pb)[32 + i] = 0xFFFF8000u;
++    SYNC(pb, 256);
++    const uint32_t out_rng = 0x3Fu << 5;
++    const uint32_t ar8 = 2048u * 8 - 1u, ar32 = 2048u * 32 - 1u, ar1 = 2048u - 1u;
++    const uint32_t wr8_cm = (8192u - 128u) | 0x7Fu, wr8_dp = (16384u - 128u) | 0x7Fu;
++    const uint32_t wr32_cm = (32768u - 128u) | 0x7Fu, wr1_cm = (1024u - 128u) | 0x7Fu, wr1_dp = (2048u - 128u) | 0x7Fu;
++    const uint32_t f16_r8 = (8u << 11) | 0x7Cu, f16_w8 = (8u << 11) - 1u;
++    const uint32_t f16_r32 = (32u << 11) | 0x7Cu, f16_w32 = (32u << 11) - 1u;
++
++    /* ---- throughput: cm32 (deep:cm act, plain weight, 1024B/K-tile) vs fp16 hmx_acc ---- */
++    memset(pa, 0x81, 65536); memset(pw, 0x01, 65536);
++    SYNC(pa, 65536); SYNC(pw, 65536);
++    uint32_t *meta_p = (uint32_t *)(pr + 256);
++    hmx_clr(); hmx8_clr(); hmx8_bias2((uint32_t)(uintptr_t)pb);
++    hmx_clr(); hmx8_clr();
++    { uint64_t a = HAP_perf_get_time_us();
++      for (int it = 0; it < 200; it++) hmx8_acc_deep_cm32(pa, ar8, pw, wr8_cm);
++      meta_p[0] = (uint32_t)(HAP_perf_get_time_us() - a); }
++    { uint64_t a = HAP_perf_get_time_us();
++      for (int it = 0; it < 200; it++) hmx_acc(pa, f16_r8, pw, f16_w8);
++      meta_p[1] = (uint32_t)(HAP_perf_get_time_us() - a); }
++    hmx_clr(); hmx8_clr();
++    { uint64_t a = HAP_perf_get_time_us();
++      for (int it = 0; it < 100; it++) hmx8_acc_deep_cm32(pa, ar32, pw, wr32_cm);
++      meta_p[2] = (uint32_t)(HAP_perf_get_time_us() - a); }
++    hmx_clr(); hmx8_clr();
++    { uint64_t a = HAP_perf_get_time_us();
++      for (int it = 0; it < 100; it++) hmx_acc(pa, f16_r32, pw, f16_w32);
++      meta_p[3] = (uint32_t)(HAP_perf_get_time_us() - a); }
++    hmx_clr(); hmx8_clr();
++    { uint64_t a = HAP_perf_get_time_us();
++      for (int it = 0; it < 200; it++) hmx8_acc_deep_cm(pa, ar8, pw, wr8_dp);
++      meta_p[4] = (uint32_t)(HAP_perf_get_time_us() - a); }
++    hmx_clr(); hmx8_clr();
++    { uint64_t a = HAP_perf_get_time_us();
++      for (int it = 0; it < 200; it++) hmx8_acc_deep_sm(pa, ar8, pw, wr8_cm);
++      meta_p[5] = (uint32_t)(HAP_perf_get_time_us() - a); }
++    hmx_clr(); hmx8_clr();
++    { uint64_t a = HAP_perf_get_time_us();
++      for (int it = 0; it < 500; it++) hmx8_acc_deep_cm32(pa, ar1, pw, wr1_cm);
++      meta_p[6] = (uint32_t)(HAP_perf_get_time_us() - a); }
++    meta_p[7] = 0x00000050u;
++
++    /* ---- weight single-byte scans with A=+1 all ---- */
++    memset(pa, 0x81, 16384); SYNC(pa, 16384);
++#define SCAN_RUN(FN, ARG_R, WRV, PCNT, OFF) do { \
++    uint16_t *rr_ = (uint16_t *)(pr + (OFF)); \
++    memset(pw, 0, 32768); SYNC(pw, 16384); \
++    for (int p_ = 0; p_ < (PCNT); p_++) { \
++      pw[p_] = 1; SYNC(pw + (p_ & ~31), 32); \
++      memset(po, 0xEE, 2048); \
++      hmx_clr(); hmx8_clr(); hmx8_bias2((uint32_t)(uintptr_t)pb); \
++      FN(pa, (ARG_R), pw, (WRV)); \
++      hmx8_st_cmsat(po, out_rng); \
++      SYNC(po, 2048); \
++      int first_ = -1, maxv_ = 0, nzc_ = 0, sum_ = 0; \
++      for (int n_ = 0; n_ < 32; n_++) { int v_ = po[n_]; if (v_ > 0 && v_ != 0xEE) { if (first_ < 0) first_ = n_; if (v_ > maxv_) maxv_ = v_; nzc_++; sum_ += v_; } } \
++      if (first_ < 0) first_ = 0xFFFF; \
++      rr_[p_*4+0] = (uint16_t)first_; rr_[p_*4+1] = (uint16_t)maxv_; rr_[p_*4+2] = (uint16_t)nzc_; rr_[p_*4+3] = (uint16_t)sum_; \
++      pw[p_] = 0; \
++    } \
++  } while (0)
++    SCAN_RUN(hmx8_acc_deep_cm32, ar8, wr8_cm, 2048, 1024);
++    SCAN_RUN(hmx8_acc_deep_cm,   ar8, wr8_dp, 4096, 17408);
++    SCAN_RUN(hmx8_acc_deep_sm,   ar8, wr8_cm, 2048, 50176);
++#undef SCAN_RUN
++
++    /* ---- F0: zero weights -> expect all-zero output ---- */
++    memset(pw, 0, 8192); SYNC(pw, 8192);
++    memset(po, 0, 2048);
++    hmx_clr(); hmx8_clr(); hmx8_bias2((uint32_t)(uintptr_t)pb);
++    hmx8_acc_deep_cm32(pa, ar8, pw, wr8_cm);
++    hmx8_st_cmsat(po, out_rng);
++    SYNC(po, 2048);
++    memcpy(pr + 75776, po, 2048);
++
++    /* ---- F1: cm32 K=32 golden with non-uniform A and W ---- */
++    for (int m = 0; m < 64; m++) for (int k = 0; k < 32; k++)
++      pa[m * 32 + k] = (uint8_t)(128 + 1 + ((m * 3 + k * 5) & 1));
++    for (int n = 0; n < 32; n++) for (int k = 0; k < 32; k++)
++      pw[n * 32 + k] = (uint8_t)((n * 7 + k * 3) % 3);
++    SYNC(pa, 2048); SYNC(pw, 1024);
++    memset(po, 0xEE, 2048);
++    hmx_clr(); hmx8_clr(); hmx8_bias2((uint32_t)(uintptr_t)pb);
++    hmx8_acc_deep_cm32(pa, ar1, pw, wr1_cm);
++    hmx8_st_cmsat(po, out_rng);
++    SYNC(po, 2048);
++    memcpy(pr + 66560, po, 2048);
++    memcpy(pr + 68608, pa, 2048);
++    memcpy(pr + 70656, pw, 1024);
++
++    /* ---- F2: deep_cm K=32 with two 32-ch weight halves ---- */
++    for (int n = 0; n < 32; n++) for (int k = 0; k < 32; k++) {
++      pw[n * 32 + k] = (uint8_t)((n * 7 + k * 3) % 3);
++      pw[1024 + n * 32 + k] = (uint8_t)((n * 11 + k * 5) % 3);
++    }
++    SYNC(pw, 2048);
++    memset(po, 0xEE, 2048);
++    hmx_clr(); hmx8_clr(); hmx8_bias2((uint32_t)(uintptr_t)pb);
++    hmx8_acc_deep_cm(pa, ar1, pw, wr1_dp);
++    hmx8_st_cmsat(po, out_rng);
++    SYNC(po, 2048);
++    memcpy(pr + 71680, po, 2048);
++    memcpy(pr + 73728, pw, 2048);
++
++    /* ---- restore bias exactly ---- */
++    for (int i = 0; i < 64; i++) ((uint32_t *)pb)[i] = saved[i];
++    SYNC(pb, 256);
++    hmx_clr(); hmx8_clr();
++    hmx8_bias2((uint32_t)(uintptr_t)pb);
++#undef SYNC
++    goto done;
++  }
+   hmx_clr();
+   g_ncb = meta[M_NCB] ? meta[M_NCB] : 120;   /* Z-Image hidden 3840 */
+   const int ntok = meta[M_NTOK], ns = ntok / 32;
+diff --git a/zimage/hexagon/mega/hmx8.S b/zimage/hexagon/mega/hmx8.S
+index 50fc39a..cebce7a 100644
+--- a/zimage/hexagon/mega/hmx8.S
++++ b/zimage/hexagon/mega/hmx8.S
+@@ -158,3 +158,51 @@ hmx_clr:
+     jumpr R31;
+ }
+ .size hmx_clr, .-hmx_clr
++
++.p2align 4,,15
++.global hmx8_acc_deep_cm32
++.type hmx8_acc_deep_cm32, @function
++hmx8_acc_deep_cm32:
++{
++    activation.ub = mxmem(R0, R1):deep:cm;
++    weight.b = mxmem(R2, R3);
++}
++{
++    jumpr R31;
++}
++.size hmx8_acc_deep_cm32, .-hmx8_acc_deep_cm32
++.p2align 4,,15
++.global hmx8_acc_deep_cm
++.type hmx8_acc_deep_cm, @function
++hmx8_acc_deep_cm:
++{
++    activation.ub = mxmem(R0, R1):deep:cm;
++    weight.b = mxmem(R2, R3):deep;
++}
++{
++    jumpr R31;
++}
++.size hmx8_acc_deep_cm, .-hmx8_acc_deep_cm
++.p2align 4,,15
++.global hmx8_acc_deep_sm
++.type hmx8_acc_deep_sm, @function
++hmx8_acc_deep_sm:
++{
++    activation.ub = mxmem(R0, R1):deep;
++    weight.b = mxmem(R2, R3);
++}
++{
++    jumpr R31;
++}
++.size hmx8_acc_deep_sm, .-hmx8_acc_deep_sm
++.p2align 4,,15
++.global hmx8_bias_store
++.type hmx8_bias_store, @function
++hmx8_bias_store:
++{
++    mxmem2(R0) = bias
++}
++{
++    jumpr R31;
++}
++.size hmx8_bias_store, .-hmx8_bias_store
+diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
+index 4e84d96..ba44363 100644
+--- a/zimage/zimagerun/zimagerun.cpp
++++ b/zimage/zimagerun/zimagerun.cpp
+@@ -698,6 +698,17 @@ static bool render_step(const std::string &root, int n, const std::string &packd
+   dump_file("t_emb.bin", t_emb, sizeof t_emb);
+   dump_file("cos.bin", cosT, (size_t)(ntok / 32) * 2048 * 4);
+   dump_file("sin.bin", sinT, (size_t)(ntok / 32) * 2048 * 4);
++  if (const char *hp = getenv("ZIMAGE_HMX8_PROBE"); hp && atoi(hp) == 2) {
++    int pm[M_NMETA]; memset(pm, 0, sizeof pm);
++    pm[M_MODE] = 99; pm[M_FIRST] = 1; pm[M_NW] = g_nw; pm[M_NCB] = 120;
++    pm[M_MID] = (int)L.meta[M_MID]; pm[M_MOD] = (int)L.meta[M_MOD];
++    std::vector<f32> pmod(6 * DIM, 0);
++    int ptimes[32];
++    if (call_block(pm, g_blk[0], g_blob, pmod.data(), ptimes) == 0) {
++      sync_inval(g_blob);
++      dump_file("hmx8_probe.bin", g_blob.p + L.meta[M_MID], 77824);
++    }
++  }
+   sync_clean(blob);
+   {
+     std::vector<int> bl; std::vector<bool> ad;
