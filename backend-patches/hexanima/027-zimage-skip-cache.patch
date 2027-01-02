@@ -8,7 +8,7 @@ index c29594e..1b9c619 100644
  void k_final_acc(uint16_t *O, const HVX_Vector *acc, int nt);
 +/* 027: zimage runner ZIMAGE_SKIP velocity step cache (runner-only change, no kernel change). */
 diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
-index 4e84d96..6d29a3f 100644
+index 4e84d96..9290158 100644
 --- a/zimage/zimagerun/zimagerun.cpp
 +++ b/zimage/zimagerun/zimagerun.cpp
 @@ -58,6 +58,14 @@ static int g_nbuf = 2;    /* 019: ZIMAGE_NBUF, streaming weight buffers (2 or 3)
@@ -31,7 +31,7 @@ index 4e84d96..6d29a3f 100644
      for (size_t i = 0; i < xb.size() / 4; i++) xr += (double)xp[i] * xp[i];
      fprintf(stderr, "ZIN sigma=%.4f x_rms=%.4f\n", sigma, sqrt(xr / (xb.size() / 4))); fflush(stderr); }
 -  /* 015: LOWRES - run the DiT on an area-averaged latent (k x smaller per side, k^2 fewer
-+  if (sigma > g_last_sigma + 0.02f) { g_step_idx = 0; }   /* new image: restart schedule */
++  if (sigma < g_last_sigma - 0.02f) { g_step_idx = 0; }   /* new image: sigma restarts (ascending schedule) */
 +  g_last_sigma = sigma;
 +  {
 +    const int cur_step = g_step_idx++;
