@@ -1,3 +1,12 @@
+diff --git a/moss/hexagon/mega/kern.h b/moss/hexagon/mega/kern.h
+index c29594e..1b9c619 100644
+--- a/moss/hexagon/mega/kern.h
++++ b/moss/hexagon/mega/kern.h
+@@ -62,3 +62,4 @@ void k_rowmax_chunk(const uint16_t *S, int nkb, int p0, int p1, const HVX_Vector
+ void k_softmax_fixed(const uint16_t *S, uint16_t *P, int nkb, const uint16_t *exp_tab, HVX_Vector *scratch, int p0, int p1, const HVX_Vector *kmask, const HVX_Vector *mx);
+ void k_acc_tile(HVX_Vector *acc, const uint16_t *t16, int first);
+ void k_final_acc(uint16_t *O, const HVX_Vector *acc, int nt);
++/* 027: zimage runner ZIMAGE_SKIP velocity step cache (runner-only change, no kernel change). */
 diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
 index 4e84d96..6d29a3f 100644
 --- a/zimage/zimagerun/zimagerun.cpp
