@@ -11,7 +11,7 @@ index c29594e..341ad89 100644
     cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
  #include <stdint.h>
 diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
-index c25883c..66a94a4 100644
+index c25883c..574de62 100644
 --- a/zimage/hexagon/mega/blk.c
 +++ b/zimage/hexagon/mega/blk.c
 @@ -279,6 +279,21 @@ static void j_delta(void *a, int i, int n) { tej_t *p = (tej_t *)a; te_delta(p->
@@ -58,7 +58,7 @@ index c25883c..66a94a4 100644
 +    const uint16_t *act16p = (const uint16_t *)(wts + off_a16);
 +    uint16_t *out_ref = (uint16_t *)(blob + meta[M_MID]);
 +    uint16_t *out_i8 = (uint16_t *)(blob + meta[M_T]);
-+    uint8_t *pbsave = vt + 0xF0000;
++    uint8_t *pbsave = vt + 0x62000;
 +    uint32_t saved[64] __attribute__((aligned(128)));
 +    memset(pbsave, 0, 256); SYNC(pbsave, 256);
 +    hmx8_bias_store((uint32_t)(uintptr_t)pbsave); SYNC(pbsave, 256);
@@ -71,11 +71,11 @@ index c25883c..66a94a4 100644
 +    }
 +    uint64_t tr1 = HAP_perf_get_time_us();
 +    /* int8 path: G m-tiles (64 rows each) per weight reread */
-+    const int G = 3;
-+    uint8_t *actv = vt;              /* G * kb * 2048 (<= 2,211,840 B) */
-+    uint8_t *wv = vt + 0xC0000;      /* kb * 1024 = 122,880 B (ends 909,312) */
-+    uint8_t *out8 = vt + 0xE0000;
-+    uint8_t *biasv = vt + 0xE1000;
++    const int G = 1;   /* 055b: keep all HMX-accessed scratch < 512 KB of VTCM */
++    uint8_t *actv = vt;              /* 64-row tile: kb * 2048 = 245,760 B */
++    uint8_t *wv = vt + 0x40000;      /* kb * 1024 = 122,880 B (ends 385,024) */
++    uint8_t *out8 = vt + 0x60000;
++    uint8_t *biasv = vt + 0x61000;
 +    uint64_t tdeq = 0;
 +    uint64_t tb0 = HAP_perf_get_time_us();
 +    for (int g0 = 0; g0 < nm; g0 += G) {
@@ -93,7 +93,7 @@ index c25883c..66a94a4 100644
 +          hmx_clr(); hmx8_clr(); hmx8_bias2((uint32_t)(uintptr_t)biasv);
 +          int rem = kb, kt = 0;
 +          while (rem > 0) {
-+            const int c = rem > 32 ? 32 : rem;
++            const int c = rem > 8 ? 8 : rem;   /* 055b: test <=8 K-tiles per call (range field) */
 +            hmx8_acc_deep_cm32(actv + (size_t)i * kb * 2048 + (size_t)kt * 2048, 2048u * (uint32_t)c - 1u,
 +                               wv + (size_t)kt * 1024, (1024u * (uint32_t)c - 128u) | 0x7Fu);
 +            rem -= c; kt += c;
