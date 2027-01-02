@@ -11,38 +11,32 @@ index c29594e..341ad89 100644
     cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
  #include <stdint.h>
 diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
-index c25883c..952dbd1 100644
+index c25883c..66a94a4 100644
 --- a/zimage/hexagon/mega/blk.c
 +++ b/zimage/hexagon/mega/blk.c
-@@ -279,6 +279,27 @@ static void j_delta(void *a, int i, int n) { tej_t *p = (tej_t *)a; te_delta(p->
+@@ -279,6 +279,21 @@ static void j_delta(void *a, int i, int n) { tej_t *p = (tej_t *)a; te_delta(p->
  static void j_aprep(void *a, int i, int n) { tej_t *p = (tej_t *)a; te_attn_prep(p->r, p->o, p->a, p->b, p->c, p->T, i, n); }
  static void j_attn(void *a, int i, int n) { tej_t *p = (tej_t *)a; te_attn(p->a, p->b, p->o, p->T, i, n); }
  static uint8_t *g_blob;
-+/* 055: int8 cm32 output (u8 offset-binary, 32 rows x 32 cols contiguous) -> fp16 crouton 32x32 tile */
-+static void i8_deq32(uint16_t *dst, const uint8_t *o8, const uint16_t *sy) {
-+  uint16_t sv[64] __attribute__((aligned(128)));
-+  memcpy(sv, sy, 64); memcpy(sv + 32, sy, 64);
-+  const HVX_Vector S = *(const HVX_Vector *)sv;
-+  const HVX_Vector M = Q6_Vh_vsplat_R(0x6400), C = Q6_Vh_vsplat_R(0x6480);
-+  const HVX_VectorPair Cw = Q6_Wqf32_vmpy_VhfVhf(S, C);
-+  const HVX_Vector Clo = Q6_V_lo_W(Cw), Chi = Q6_V_hi_W(Cw);
-+  HVX_Vector *d = (HVX_Vector *)dst;
-+  for (int j = 0; j < 8; j++) {
-+    const HVX_Vector v = *(const HVX_Vector *)(o8 + j * 128);
-+    const HVX_VectorPair P = Q6_Wuh_vunpack_Vub(v);
-+    const HVX_Vector u2[2] = {Q6_V_vor_VV(Q6_V_lo_W(P), M), Q6_V_vor_VV(Q6_V_hi_W(P), M)};
-+    for (int t = 0; t < 2; t++) {
-+      const HVX_VectorPair pr = Q6_Wqf32_vmpy_VhfVhf(u2[t], S);
-+      d[2 * j + t] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
-+          Q6_Vqf32_vsub_Vqf32Vqf32(Q6_V_hi_W(pr), Chi),
-+          Q6_Vqf32_vsub_Vqf32Vqf32(Q6_V_lo_W(pr), Clo)));
++/* 055: int8 cm32 output (u8 offset-binary, 32x32 row-major) -> fp16 crouton tile.
++   fp16 crouton vector p (rows 2p,2p+1): halfword 2c = row 2p col c, 2c+1 = row 2p+1 col c. */
++static void i8_deq32(uint16_t *dst, const uint8_t *o8, const float *syf) {
++  for (int p = 0; p < 16; p++) {
++    const uint8_t *ra = o8 + (2 * p) * 32, *rb = ra + 32;
++    uint16_t *d = dst + p * 64;
++    for (int c = 0; c < 32; c++) {
++      __fp16 ha = (__fp16)(((int)ra[c] - 128) * syf[c]);
++      __fp16 hb = (__fp16)(((int)rb[c] - 128) * syf[c]);
++      d[2 * c] = *(uint16_t *)&ha;
++      d[2 * c + 1] = *(uint16_t *)&hb;
 +    }
 +  }
 +}
++
  static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int wfd, const uint8_t *modp, int modlen, int *times, int ntimes, int *rc) {
    uint8_t *blob = g_blob; if (!blob) { *rc = -6; return 0; }
    uint32_t te0 = us_now();
-@@ -308,6 +329,86 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
+@@ -308,6 +323,86 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
        if (HAP_compute_res_hmx_lock(ctx)) { *rc = -2; return 0; }
      }
      if (tr) { *rc = -77; HAP_compute_res_hmx_unlock(ctx); return 0; } }
@@ -59,7 +53,7 @@ index c25883c..952dbd1 100644
 +    const int M = (int)hd[2], N = (int)hd[3], K = (int)hd[4], nb = (int)hd[5], kb = (int)hd[6], nm = (int)hd[7];
 +    const uint32_t off_w = hd[8], off_sw = hd[9], off_ib0 = hd[10], off_sy = hd[11], off_bias = hd[12], off_a8 = hd[13], off_a16 = hd[14];
 +    const uint8_t *i8w = wts + off_w, *biasm = wts + off_bias, *a8all = wts + off_a8;
-+    const uint16_t *syall = (const uint16_t *)(wts + off_sy);
++    const float *syall = (const float *)(wts + off_sy);
 +    const uint16_t *wq8 = (const uint16_t *)(wts + W_O);
 +    const uint16_t *act16p = (const uint16_t *)(wts + off_a16);
 +    uint16_t *out_ref = (uint16_t *)(blob + meta[M_MID]);
