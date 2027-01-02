@@ -11,7 +11,7 @@ index c29594e..341ad89 100644
     cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
  #include <stdint.h>
 diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
-index c25883c..ef5892d 100644
+index c25883c..835d354 100644
 --- a/zimage/hexagon/mega/blk.c
 +++ b/zimage/hexagon/mega/blk.c
 @@ -279,6 +279,21 @@ static void j_delta(void *a, int i, int n) { tej_t *p = (tej_t *)a; te_delta(p->
@@ -36,7 +36,7 @@ index c25883c..ef5892d 100644
  static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int wfd, const uint8_t *modp, int modlen, int *times, int ntimes, int *rc) {
    uint8_t *blob = g_blob; if (!blob) { *rc = -6; return 0; }
    uint32_t te0 = us_now();
-@@ -308,6 +323,87 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
+@@ -308,6 +323,85 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
        if (HAP_compute_res_hmx_lock(ctx)) { *rc = -2; return 0; }
      }
      if (tr) { *rc = -77; HAP_compute_res_hmx_unlock(ctx); return 0; } }
@@ -58,7 +58,7 @@ index c25883c..ef5892d 100644
 +    const uint16_t *act16p = (const uint16_t *)(wts + off_a16);
 +    uint16_t *out_ref = (uint16_t *)(blob + meta[M_MID]);
 +    uint16_t *out_i8 = (uint16_t *)(blob + meta[M_T]);
-+    uint8_t *pbsave = vt + 0x3F000;
++    uint8_t *pbsave = vt + 0x242000;
 +    uint32_t saved[64] __attribute__((aligned(128)));
 +    memset(pbsave, 0, 256); SYNC(pbsave, 256);
 +    hmx8_bias_store((uint32_t)(uintptr_t)pbsave); SYNC(pbsave, 256);
@@ -72,10 +72,10 @@ index c25883c..ef5892d 100644
 +    uint64_t tr1 = HAP_perf_get_time_us();
 +    /* int8 path: G m-tiles (64 rows each) per weight reread */
 +    const int G = 1;   /* 055b: keep all HMX-accessed scratch < 512 KB of VTCM */
-+    uint8_t *actv = vt;              /* 64-row tile: kb * 2048 = 245,760 B (ends 0x3C000) */
-+    uint8_t *wv = vt + 0x3C000;      /* 8-K-tile weight chunk: 8,192 B (0x3C000..0x3E000) */
-+    uint8_t *biasv = vt + 0x3E000;   /* 256 B */
-+    uint8_t *out8 = vt + 0x3E800;    /* 2,048 B, 2 KB aligned (ends 0x3F000) */
++    uint8_t *actv = vt;              /* G * kb * 2048 = 2,211,840 B (0x21C000) */
++    uint8_t *wv = vt + 0x220000;     /* full weight n-panel: kb*1024 = 122,880 B (ends 0x23E000) */
++    uint8_t *biasv = vt + 0x241000;  /* 256 B */
++    uint8_t *out8 = vt + 0x240000;   /* 2,048 B, 2 KB aligned (0x240000..0x240800) */
 +    uint64_t tdeq = 0;
 +    uint64_t tb0 = HAP_perf_get_time_us();
 +    for (int g0 = 0; g0 < nm; g0 += G) {
@@ -83,20 +83,18 @@ index c25883c..ef5892d 100644
 +      vcp(actv, a8all + (size_t)g0 * kb * 2048, (size_t)gn * kb * 2048);
 +      SYNC(actv, (size_t)gn * kb * 2048);
 +      for (int n = 0; n < nb; n++) {
++        vcp(wv, i8w + (size_t)n * kb * 1024, (size_t)kb * 1024);
++        SYNC(wv, (size_t)kb * 1024);
 +        for (int i = 0; i < gn; i++) {
 +          const int mt = g0 + i;
 +          vcp(biasv, biasm + ((size_t)mt * nb + n) * 256, 256);
 +          SYNC(biasv, 256);
 +          asm volatile("barrier" ::: "memory");
 +          hmx_clr(); hmx8_clr(); hmx8_bias2((uint32_t)(uintptr_t)biasv);
-+          int rem = kb, kt = 0;
-+          while (rem > 0) {
-+            const int c = rem > 8 ? 8 : rem;   /* 055c: copy weight chunk low (<256KB) */
-+            vcp(wv, i8w + (size_t)n * kb * 1024 + (size_t)kt * 1024, (size_t)c * 1024);
-+            SYNC(wv, (size_t)c * 1024);
++          for (int kt = 0; kt < kb; kt += 8) {
++            const int c = kb - kt < 8 ? kb - kt : 8;
 +            hmx8_acc_deep_cm32(actv + (size_t)i * kb * 2048 + (size_t)kt * 2048, 2048u * (uint32_t)c - 1u,
-+                               wv, (1024u * (uint32_t)c - 128u) | 0x7Fu);
-+            rem -= c; kt += c;
++                               wv + (size_t)kt * 1024, (1024u * (uint32_t)c - 128u) | 0x7Fu);
 +          }
 +          hmx8_st_cmsat(out8, 0x3Fu << 5);
 +          SYNC(out8, 2048);
