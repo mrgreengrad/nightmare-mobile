@@ -11,7 +11,7 @@ index c29594e..341ad89 100644
     cp -r moss/hexagon/mega zimage/hexagon/mega then apply the Z-Image changes. */
  #include <stdint.h>
 diff --git a/zimage/hexagon/mega/blk.c b/zimage/hexagon/mega/blk.c
-index c25883c..0fc65b2 100644
+index c25883c..ef5892d 100644
 --- a/zimage/hexagon/mega/blk.c
 +++ b/zimage/hexagon/mega/blk.c
 @@ -279,6 +279,21 @@ static void j_delta(void *a, int i, int n) { tej_t *p = (tej_t *)a; te_delta(p->
@@ -36,7 +36,7 @@ index c25883c..0fc65b2 100644
  static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int wfd, const uint8_t *modp, int modlen, int *times, int ntimes, int *rc) {
    uint8_t *blob = g_blob; if (!blob) { *rc = -6; return 0; }
    uint32_t te0 = us_now();
-@@ -308,6 +323,86 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
+@@ -308,6 +323,87 @@ static int mega_block_impl(remote_handle64 hd, const int *meta, int nmeta, int w
        if (HAP_compute_res_hmx_lock(ctx)) { *rc = -2; return 0; }
      }
      if (tr) { *rc = -77; HAP_compute_res_hmx_unlock(ctx); return 0; } }
@@ -75,7 +75,7 @@ index c25883c..0fc65b2 100644
 +    uint8_t *actv = vt;              /* 64-row tile: kb * 2048 = 245,760 B (ends 0x3C000) */
 +    uint8_t *wv = vt + 0x3C000;      /* 8-K-tile weight chunk: 8,192 B (0x3C000..0x3E000) */
 +    uint8_t *biasv = vt + 0x3E000;   /* 256 B */
-+    uint8_t *out8 = vt + 0x3E100;    /* 2,048 B (ends 0x3E900 < 0x40000) */
++    uint8_t *out8 = vt + 0x3E800;    /* 2,048 B, 2 KB aligned (ends 0x3F000) */
 +    uint64_t tdeq = 0;
 +    uint64_t tb0 = HAP_perf_get_time_us();
 +    for (int g0 = 0; g0 < nm; g0 += G) {
@@ -110,6 +110,7 @@ index c25883c..0fc65b2 100644
 +      }
 +    }
 +    uint64_t tb1 = HAP_perf_get_time_us();
++    SYNC(out_i8, (size_t)1152 * 3840 * 2);   /* flush int8 output to DDR (DSP cache) */
 +    times[0] = (int)(tr1 - tr0);
 +    times[1] = (int)(tb1 - tb0);
 +    times[2] = (int)tdeq;
