@@ -156,10 +156,10 @@ index 50fc39a..806b8cf 100644
 +}
 +.size hmx8_bias_store, .-hmx8_bias_store
 diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
-index 4e84d96..f5b1953 100644
+index 4e84d96..4cf363f 100644
 --- a/zimage/zimagerun/zimagerun.cpp
 +++ b/zimage/zimagerun/zimagerun.cpp
-@@ -698,6 +698,30 @@ static bool render_step(const std::string &root, int n, const std::string &packd
+@@ -698,6 +698,31 @@ static bool render_step(const std::string &root, int n, const std::string &packd
    dump_file("t_emb.bin", t_emb, sizeof t_emb);
    dump_file("cos.bin", cosT, (size_t)(ntok / 32) * 2048 * 4);
    dump_file("sin.bin", sinT, (size_t)(ntok / 32) * 2048 * 4);
@@ -178,10 +178,11 @@ index 4e84d96..f5b1953 100644
 +      sync_inval(blob);
 +      fprintf(stderr, "I8PROBE call r=%d fp16_us=%d i8_us=%d deq_us=%d mark=%d\n", r, ptimes[0], ptimes[1], ptimes[2], ptimes[3]);
 +      fflush(stderr);
-+      if (r == 0 && ntok == 1152) {
-+        dump_file("i8_ref.bin", blob.p + L.meta[M_MID], (size_t)ntok * DIM * 2);
-+        dump_file("i8_out.bin", blob.p + L.meta[M_T], (size_t)ntok * DIM * 2);
-+        fprintf(stderr, "I8PROBE dumped ref/out %zu bytes\n", (size_t)ntok * DIM * 2);
++      if (r == 0) {
++        const size_t nb = (size_t)1152 * DIM * 2;
++        dump_file("i8_ref.bin", blob.p + L.meta[M_MID], nb);
++        dump_file("i8_out.bin", blob.p + L.meta[M_T], nb);
++        fprintf(stderr, "I8PROBE dumped ref/out %zu bytes (ntok=%d)\n", nb, ntok);
 +        fflush(stderr);
 +      }
 +      return true;
