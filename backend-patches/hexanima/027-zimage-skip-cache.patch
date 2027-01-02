@@ -1,0 +1,88 @@
+diff --git a/zimage/zimagerun/zimagerun.cpp b/zimage/zimagerun/zimagerun.cpp
+index 4e84d96..6d29a3f 100644
+--- a/zimage/zimagerun/zimagerun.cpp
++++ b/zimage/zimagerun/zimagerun.cpp
+@@ -58,6 +58,14 @@ static int g_nbuf = 2;    /* 019: ZIMAGE_NBUF, streaming weight buffers (2 or 3)
+ static int g_lowres = 1;  /* 015: ZIMAGE_LOWRES (1=off, 2=half latent per side -> 4x fewer image tokens) */
+ static float g_lowres_full_sigma = 10.0f;   /* 015: run full resolution when sigma < this (last ~2 of 8 steps) */
+ static float g_lowres_x0_mix = 0.0f;   /* 015: 0 = upsample velocity, 1 = x0 reconstruction, in between = blend */
++
++/* 027: deterministic step-skip cache (training-free). ZIMAGE_SKIP="2,5": those 0-based runner
++   calls write back the last computed velocity for the same latent shape instead of running the DiT. */
++struct VCache { int H = 0, W = 0; std::vector<f32> v; };
++static int g_skip_mask = 0;
++static int g_step_idx = 0;
++static float g_last_sigma = 1e30f;
++static std::vector<VCache> g_vc;
+ template <class F> static void par_for(int n, F f) {
+   int nt = n < g_cputh ? n : g_cputh; if (nt < 2) { for (int i = 0; i < n; i++) f(i); return; }
+   std::vector<std::thread> th;
+@@ -548,7 +556,25 @@ static bool render_step(const std::string &root, int n, const std::string &packd
+   { double xr = 0; const f32 *xp = (const f32 *)xb.data();
+     for (size_t i = 0; i < xb.size() / 4; i++) xr += (double)xp[i] * xp[i];
+     fprintf(stderr, "ZIN sigma=%.4f x_rms=%.4f\n", sigma, sqrt(xr / (xb.size() / 4))); fflush(stderr); }
+-  /* 015: LOWRES - run the DiT on an area-averaged latent (k x smaller per side, k^2 fewer
++  if (sigma > g_last_sigma + 0.02f) { g_step_idx = 0; }   /* new image: restart schedule */
++  g_last_sigma = sigma;
++  {
++    const int cur_step = g_step_idx++;
++    const bool skip = (cur_step < 31) && ((g_skip_mask >> cur_step) & 1);
++    if (skip) {
++      for (auto &c : g_vc) {
++        if (c.H == H && c.W == W && c.v.size() == (size_t)C * H * W) {
++          if (!writefile(root + "/v.bin", c.v.data(), c.v.size() * 4)) return false;
++          double vr = 0; for (f32 q : c.v) vr += (double)q * q;
++          fprintf(stderr, "ZSKIP step=%d sigma=%.4f %dx%d reuse_v rms=%.4f\n", cur_step, sigma, H, W, sqrt(vr / c.v.size())); fflush(stderr);
++          dump_file("v_calc.bin", c.v.data(), c.v.size() * 4);
++          FILE *dd = fopen((root + "/done").c_str(), "w"); if (dd) fclose(dd);
++          return true;
++        }
++      }
++      fprintf(stderr, "ZSKIP step=%d sigma=%.4f %dx%d no-cache->compute\n", cur_step, sigma, H, W); fflush(stderr);
++    }
++  }  /* 015: LOWRES - run the DiT on an area-averaged latent (k x smaller per side, k^2 fewer
+      image tokens) for high-sigma steps, then bilinearly upsample the velocity back to full size. */
+   const bool use_low = g_lowres > 1 && sigma >= g_lowres_full_sigma
+                     && (H % g_lowres == 0) && (W % g_lowres == 0);
+@@ -746,6 +772,7 @@ static bool render_step(const std::string &root, int n, const std::string &packd
+   if (g_prof) { fprintf(stderr, "ZPROF ntok=%d t_emb=%.2fs cap_emb=%.2fs x_emb=%.2fs refiners=%.2fs main30=%.2fs final=%.2fs total=%.2fs\n", ntok, tt_emb, tt_cap, tt_x, tt_ref, tt_main, tt_fin, tt_emb + tt_cap + tt_x + tt_ref + tt_main + tt_fin); fflush(stderr); }
+   { double vr = 0; for (size_t i = 0; i < v.size(); i++) vr += (double)v[i] * v[i];
+     fprintf(stderr, "ZSTEP sigma=%.4f ntok=%d low=%d v_rms=%.4f\n", sigma, ntok, use_low ? 1 : 0, sqrt(vr / v.size())); fflush(stderr); }
++  const f32 *vout = v.data();
+   if (use_low) {
+     /* Blend between bilinearly upsampled velocity (mix=0, preserves high-frequency
+        structure) and Anima NM_LOWRES style x0 reconstruction (mix=1, removes noise
+@@ -762,10 +789,17 @@ static bool render_step(const std::string &root, int n, const std::string &packd
+     }
+     writefile(root + "/v.bin", vup.data(), vup.size() * 4);
+     dump_file("v_calc.bin", vup.data(), vup.size() * 4);
++    vout = vup.data();
+   } else {
+     writefile(root + "/v.bin", v.data(), v.size() * 4);
+     dump_file("v_calc.bin", v.data(), v.size() * 4);   // same-step velocity for CPU golden cross-check
+   }
++  { /* 027: remember this step's velocity for later skip reuse (keyed by latent size). */
++    VCache *c = nullptr;
++    for (auto &e : g_vc) if (e.H == H && e.W == W) c = &e;
++    if (!c) { g_vc.push_back(VCache()); c = &g_vc.back(); c->H = H; c->W = W; }
++    c->v.assign(vout, vout + (size_t)C * H * W);
++  }
+   FILE *d = fopen((root + "/done").c_str(), "w"); if (d) fclose(d);
+   return true;
+ }
+@@ -786,6 +820,7 @@ int main(int argc, char **argv) {
+   { const char *v; if ((v = getenv("ZIMAGE_LOWRES"))) { g_lowres = atoi(v); if (g_lowres < 1) g_lowres = 1; if (g_lowres > 4) g_lowres = 4; } }
+   { const char *v; if ((v = getenv("ZIMAGE_LOWRES_FULL_SIGMA"))) g_lowres_full_sigma = atof(v); }
+   { const char *v; if ((v = getenv("ZIMAGE_LOWRES_X0_MIX"))) { g_lowres_x0_mix = atof(v); if (g_lowres_x0_mix < 0) g_lowres_x0_mix = 0; if (g_lowres_x0_mix > 1) g_lowres_x0_mix = 1; } }
++  { const char *v; if ((v = getenv("ZIMAGE_SKIP"))) { g_skip_mask = 0; for (const char *p = v; *p;) { char *e; long k = strtol(p, &e, 10); if (e == p) { ++p; continue; } if (k >= 0 && k < 31) g_skip_mask |= (int)(1u << k); p = e; if (*p == ',') ++p; } } }
+   rpcmem_init();
+   struct remote_rpc_control_unsigned_module ud = {CDSP_DOMAIN_ID, 1};
+   remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &ud, sizeof ud);
+@@ -802,6 +837,7 @@ int main(int argc, char **argv) {
+     return 1;
+   }
+   fprintf(stderr, "glue loaded: %zu tensors\n", g_glue.t.size());
++  fprintf(stderr, "ZSKIP mask=0x%x (ZIMAGE_SKIP=%s)\n", g_skip_mask, getenv("ZIMAGE_SKIP") ? getenv("ZIMAGE_SKIP") : "");
+   int next = 0;
+   std::string ready_p = root + "/ready", done_p = root + "/done";
+   while (true) {
